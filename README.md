@@ -69,8 +69,11 @@ Checked on one phone, a Pixel 8 with 128 GB.
 
 **Speed.** The interface runs at 120 Hz. Of the refreshes with something moving, this share had a new picture (warm phone, three rounds each): opening
 Control Center 96 %, closing it 95 %, opening Spotlight 92 %, closing it 80 %, opening the notifications 71 %, closing them 97 %. Closing Spotlight and opening the
-notifications still stutter. The first minute or two after a boot are busy. Speedometer 3.1 in Safari gives 8.9; a
-real iPhone 15 Pro gives 45.
+notifications still stutter. The first minute or two after a boot are busy. After some of the times the screen
+comes on, Safari scrolls with a new picture in only 79 % of the refreshes instead of 98 %, until the screen next goes off: known cause, being worked on.
+
+Speedometer 3.1 in Safari gives 10 to 11.5. A real iPhone 15 Pro gave 45, very probably with iOS 27, whose Safari has a fix that iOS 26.6.2 lacks.
+That fix, and a processor setting, bring the phone to about 12 in our tests; they are not in the published build yet.
 
 ## How it fits together
 
