@@ -7,6 +7,9 @@ Pixel's hardware here, starts Apple's own system from the phone's storage: launc
 This repository holds **source code only**. Apple's system, Google's firmware and Broadcom's programs are not in it: you take them from
 your own IPSW and your phone's factory image, with the scripts here. How to build: **[docs/BUILDING.md](docs/BUILDING.md)**.
 
+**An installer with a window**, for Windows, macOS and Linux, with nothing to build: [Pixel8-ios-flasher](https://github.com/DoomGuy41/Pixel8-ios-flasher) (its first
+release is being prepared). Its images have run on the phone; a whole installation with it has not been done yet.
+
 > **Read this first.** It is an experiment, for people who can recover a phone with `fastboot`. It needs an unlocked bootloader and
 > **erases everything on the phone** (`userdata`). Only `boot_a` and `userdata` are written, so going back to Android is flashing the
 > factory image. Never flash bootloader partitions, and never lock the bootloader with this installed: that can brick the phone.
@@ -125,7 +128,7 @@ not change:
 | What | Licence |
 |---|---|
 | `hakios/`, what came from HakiOS, our changes to its files included | MIT for its own work, APSL-2.0 for what extends Apple's kernel (`hakios/NOTICE.md`, `hakios/LICENSES/`); a file's own header comes first |
-| `zuma_wlan.c`, `zuma_wlan_pcie.c`, `zuma_bt.c`, `zuma_haptic.c`, `zuma_torch.c`, `zuma_camera.c`, `zuma_camera_fe.c`, `zuma_usbmux.c`, `zuma_usbmux_proto.c`, `zuma_ptp.c`, `ZumaUSBMux.cpp`, `tools/usbmux-log.py`, `tools/cam/hakios.akita_camera.c` | **None stated** by the Pixel 8a and Pixel 8 packages they come from. Their authors keep all rights; included with credit, and removed if they ask |
+| `zuma_wlan.c`, `zuma_wlan_pcie.c`, `zuma_bt.c`, `zuma_haptic.c`, `zuma_torch.c`, `zuma_camera.c`, `zuma_camera_fe.c`, `zuma_usbmux.c`, `zuma_usbmux_proto.c`, `zuma_ptp.c`, `ZumaUSBMux.cpp`, `tools/usbmux-log.py`, `tools/cam/hakios.akita_camera.c` | **None stated** by the Pixel 8a and Pixel 8 packages they come from. Martin Valba and 3kierz, their authors, allowed this repository to hold them, changed, and to give them out compiled (December 2026). They keep all other rights: for another use, ask them |
 | `zuma_battery_models.h`, `zuma_aoc_script.h` | Data: from Google's GPL-2.0 device tree, and recorded from its Linux audio driver |
 | `uefi/ShibaPkg` | BSD-2-Clause-Patent; `Drivers/ShibaUfsHcDxe/cal` and the driver that links it: GPL-2.0-only (Google, Samsung) |
 | `mesa/hakios-mesa.patch` | MIT, as Mesa |
