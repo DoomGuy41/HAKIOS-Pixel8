@@ -173,9 +173,14 @@ OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
  * frame to the panel the memory is busy enough, and the copy took half as long again when
  * this ran beside it), or a moment later by a thread of this file's if no frames are going
  * out, or by whoever asks for the memory if that comes first.
+ *
+ * Where the panel fetches the surfaces itself (Pixel 8) nothing is copied, and the display's thread has to hand over the next
+ * frame: clearing 12 MB and writing it back held it for 10 ms, whenever a page scrolled in Safari let go of a big surface, and
+ * every frame after it was late too (2026-12-25). There a thread of its own does it at once (gSurfaceClearAside).
  */
 #define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
 #define SURFACE_KEPT            4
+#define SURFACE_STRETCH         (128u << 10)
 #define SURFACE_CLEAR_MS        40              /* kept memory is cleared this long after, if the display's driver has not done it */
 
 static struct {
@@ -191,6 +196,8 @@ static thread_call_t    gSurfaceClearing;
 static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 /* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
+uint32_t                gSurfaceClearAside;     /* kern.hakios.surf_aside: 1, not on the display's thread; set as the display starts */
+uint32_t                gSurfacesCleared[2];
 
 /*
  * Zeroes the processor wrote are in its cache, dirty, until they are written back: the GPU then draws into the memory
@@ -257,9 +264,21 @@ MiniIOSurfaceClearKept(void)
 		}
 		gSurfaceKept[i].busy = true;
 		IOLockUnlock(gSurfaceKeptLock);
-		bzero(memory->getBytesNoCopy(), memory->getCapacity());
-		surfaceMemoryWriteBack(memory->getBytesNoCopy(), memory->getCapacity());
+		const uint64_t began = mach_absolute_time();
+		uint64_t took;
+
+		/* (a stretch at a time: what is written back is still in the core's own cache) */
+		for (vm_size_t at = 0, all = memory->getCapacity(); at < all; at += SURFACE_STRETCH) {
+			uint8_t * from = (uint8_t *) memory->getBytesNoCopy() + at;
+			const vm_size_t bytes = all - at < SURFACE_STRETCH ? all - at : SURFACE_STRETCH;
+
+			bzero(from, bytes);
+			surfaceMemoryWriteBack(from, bytes);
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &took);
 		IOLockLock(gSurfaceKeptLock);
+		gSurfacesCleared[0]++;
+		gSurfacesCleared[1] += (uint32_t) (took / 1000);
 		gSurfaceKept[i].busy = false;
 		gSurfaceKept[i].clear = true;
 	}
@@ -279,7 +298,14 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
  * makes its surfaces, there was no such piece any more (213452-run.log, 214528-run.log) -- the kernel's memory below 4 GB is
  * a window of some 190 MB, taken in pages by then.
  */
-#define SCANOUT_SLOTS   4
+/*
+ * CoreAnimation shows its frames from three pieces and makes the third anew each time the screen comes on; the thirds of the
+ * times before stay with it for a while (kern.hakios.scan_slots). With all of them taken the new one gets ordinary memory, and
+ * the processor copies every third frame until the screen next goes off: 79 % of the refreshes with a new picture instead of
+ * 98 (2026-12-25). Five, all that fit in the 64 MB, put that off by one wake-up; they do not cure it. OPEN: why the old
+ * ones are not let go.
+ */
+#define SCANOUT_SLOTS   5
 #define SCANOUT_MAPS    16
 static uint32_t gScanoutWidth, gScanoutHeight;
 static IOLock * gScanoutLock;
@@ -292,7 +318,10 @@ static struct {
 	int                             baseRetain;     /* md retain count when idle */
 	bool                            busy;
 	bool                            lingering;     /* let go by its surface while somebody else still held the memory */
+	MiniIOSurface *                 owner;          /* (for kern.hakios.scan_slots; under gScanoutLock) */
+	uint64_t                        given;          /* when, mach_absolute_time */
 } gScanoutSlot[SCANOUT_SLOTS];
+static uint32_t gScanoutNone;                           /* frames of the window server's that found none free */
 static struct {
 	task_t                          task;
 	uint64_t                        userBase;
@@ -382,8 +411,12 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 			if (gSurfaceClear) {
 				AbsoluteTime deadline;
 
-				clock_interval_to_deadline(SURFACE_CLEAR_MS, kMillisecondScale, &deadline);
-				thread_call_enter_delayed(gSurfaceClearing, deadline);
+				if (gSurfaceClearAside) {
+					thread_call_enter(gSurfaceClearing);
+				} else {
+					clock_interval_to_deadline(SURFACE_CLEAR_MS, kMillisecondScale, &deadline);
+					thread_call_enter_delayed(gSurfaceClearing, deadline);
+				}
 			}
 			return;
 		}
@@ -422,6 +455,7 @@ MiniIOSurface::free(void)
 		IOLockLock(gScanoutLock);
 		for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 			if (gScanoutSlot[i].md == scanoutMem) {
+				gScanoutSlot[i].owner = NULL;
 				if (scanoutMem->getRetainCount() <= gScanoutSlot[i].baseRetain + 1) {
 					gScanoutSlot[i].busy = false;
 				} else {
@@ -986,6 +1020,8 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 				if (gScanoutSlot[i].md != NULL && !gScanoutSlot[i].busy &&
 				    gScanoutSlot[i].size >= (vm_size_t) PAGE_SIZE + alloc) {
 					gScanoutSlot[i].busy = true;
+					gScanoutSlot[i].owner = s;
+					gScanoutSlot[i].given = mach_absolute_time();
 					s->scanoutMem = gScanoutSlot[i].md;
 					s->scanoutMem->retain();
 					s->kbase = (uint8_t *) gScanoutSlot[i].kmap->getVirtualAddress();
@@ -998,6 +1034,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 					s->scanoutPhys = gScanoutSlot[i].phys;
 				}
 			}
+			gScanoutNone += s->memory == NULL && s->scanoutMem == NULL;
 			IOLockUnlock(gScanoutLock);
 			if (s->scanoutMem != NULL) {
 				bzero(s->kbase, (size_t) PAGE_SIZE + alloc);
@@ -1423,6 +1460,40 @@ surfacesVolatileSysctl(struct sysctl_oid * oidp, void * arg1 __unused, int arg2 
 	return sysctl_handle_string(oidp, text, 0, req);
 }
 
+/* The panel's pieces: "PIECE: free", or the surface that has it, its age in seconds, its holders, and its state's */
+static int
+scanoutSlotsSysctl(struct sysctl_oid * oidp, void * arg1 __unused, int arg2 __unused, struct sysctl_req * req)
+{
+	char text[SCANOUT_SLOTS * 80 + 40];
+	size_t n = 0;
+
+	if (gScanoutLock == NULL) {
+		return ENOENT;
+	}
+	IOLockLock(gScanoutLock);
+	n += (size_t) scnprintf(text + n, sizeof(text) - n, "none free %u times", gScanoutNone);
+	for (unsigned i = 0; i < SCANOUT_SLOTS && gScanoutSlot[i].size != 0; i++) {
+		const MiniIOSurface * s = gScanoutSlot[i].owner;
+		uint64_t ns = 0;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - gScanoutSlot[i].given, &ns);
+		if (!gScanoutSlot[i].busy) {
+			n += (size_t) scnprintf(text + n, sizeof(text) - n, "\n%u: free", i);
+		} else if (s == NULL) {
+			n += (size_t) scnprintf(text + n, sizeof(text) - n, "\n%u: let go, still held (%d)", i,
+			    gScanoutSlot[i].md != NULL ? gScanoutSlot[i].md->getRetainCount() : 0);
+		} else {
+			n += (size_t) scnprintf(text + n, sizeof(text) - n, "\n%u: surface %u, %llu s, %d holders, on the panel %d, GPU %d", i,
+			    s->sid, ns / NSEC_PER_SEC, s->getRetainCount(), (int) s->shownReading, (int) s->gpuBusy);
+		}
+	}
+	IOLockUnlock(gScanoutLock);
+	return sysctl_handle_string(oidp, text, 0, req);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, scan_slots, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, scanoutSlotsSysctl, "A",
+    "the pieces of memory the panel can fetch, and the surfaces that have them");
+
 SYSCTL_PROC(_kern, OID_AUTO, surfaces_volatile, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, surfacesVolatileSysctl, "A",
     "IOSurfaces marked volatile: idle ones and their bytes, then all of them and their bytes (only counted, never purged)");
 
@@ -1574,7 +1645,8 @@ MiniIOSurfaceStart(IOService * provider)
 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
 		gSurfaceTraceOf[0] = 0;
 	}
-	gSurfaceClearing = thread_call_allocate(surfaceMemoryClear, NULL);
+	/* (below the threads that draw) */
+	gSurfaceClearing = thread_call_allocate_with_priority(surfaceMemoryClear, NULL, THREAD_CALL_PRIORITY_USER);
 	root = OSTypeAlloc(IOCoreSurfaceRoot);
 	if (root == NULL || !root->init() || !root->attach(provider)) {
 		OSSafeReleaseNULL(root);

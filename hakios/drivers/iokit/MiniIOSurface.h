@@ -241,6 +241,8 @@ void            MiniIOSurfaceReport(uint64_t * count, uint64_t * bytes, uint64_t
 void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint64_t * waitedUs);
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
+extern uint32_t gSurfaceClearAside;     /* kept memory is cleared by a thread of its own, not on the display's */
+extern uint32_t gSurfacesCleared[2];    /* pieces cleared so, and microseconds */
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 extern "C" void MiniIOSurfaceGPUBusy(uint32_t sid, int32_t delta);

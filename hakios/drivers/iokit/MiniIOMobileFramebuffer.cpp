@@ -323,6 +323,64 @@ static unsigned gShownLogNext;
 #define WANTED_LOG 64
 static struct { uint32_t swap; uint64_t at; } gWanted[WANTED_LOG];      /* by the swap's number: the time asked for (continuous) */
 
+/* The last swaps, each one's way in us of mach_absolute_time (kern.hakios.swaps): its number, the time CoreAnimation wanted it shown
+ * at, SwapBegin, SwapEnd, its GPU work seen done, given to the display, its refresh (0: none, left out) */
+enum { STAGE_WANTED, STAGE_BEGIN, STAGE_END, STAGE_GPU, STAGE_FLIP, STAGE_SHOWN, STAGE_WRITTEN, STAGE_TAKEN, STAGES };
+#define STAGE_LOG 256
+static struct { uint32_t swap; uint64_t at[STAGES]; } gStages[STAGE_LOG];
+
+static void
+stage(uint32_t swap, unsigned which, uint64_t at)
+{
+	if (which == STAGE_BEGIN) {
+		bzero(gStages[swap % STAGE_LOG].at, sizeof(gStages[0].at));
+		gStages[swap % STAGE_LOG].swap = swap;
+	}
+	if (gStages[swap % STAGE_LOG].swap == swap) {
+		gStages[swap % STAGE_LOG].at[which] = at;
+	}
+}
+
+extern "C" void hakios_fb_swap_written(uint32_t swap, uint64_t at);
+void
+hakios_fb_swap_written(uint32_t swap, uint64_t at)
+{
+	stage(swap, STAGE_WRITTEN, at);
+}
+
+static int
+sysctl_swaps SYSCTL_HANDLER_ARGS
+{
+	const size_t size = STAGE_LOG * 130;
+	char * text = (char *) IOMallocZeroData(size);
+	size_t used = 0;
+	uint32_t last = 0;
+	int error;
+
+	if (text == NULL) {
+		return ENOMEM;
+	}
+	for (unsigned i = 0; i < STAGE_LOG; i++) {
+		last = gStages[i].swap > last ? gStages[i].swap : last;
+	}
+	for (uint32_t id = last > STAGE_LOG ? last - STAGE_LOG + 1 : 1; id <= last; id++) {
+		if (gStages[id % STAGE_LOG].swap != id) {
+			continue;
+		}
+		used += (size_t) scnprintf(text + used, size - used, "%u", id);
+		for (unsigned w = 0; w < STAGES; w++) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(gStages[id % STAGE_LOG].at[w], &ns);
+			used += (size_t) scnprintf(text + used, size - used, " %llu", ns / NSEC_PER_USEC);
+		}
+		used += (size_t) scnprintf(text + used, size - used, "\n");
+	}
+	error = SYSCTL_OUT(req, text, used + 1);
+	IOFreeData(text, size);
+	return error;
+}
+
 static int
 sysctl_shown SYSCTL_HANDLER_ARGS
 {
@@ -351,8 +409,21 @@ sysctl_shown SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, swaps, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_swaps, "A",
+    "the last swaps, us: number, time wanted, SwapBegin, SwapEnd, GPU done, given to the display, on the panel");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, shown, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_shown, "A",
     "the last frames on the panel: ms, refreshes since the one before, us waited for the refresh, swap");
+/*
+ * Frames left out because the one after them was ready too (skipLate). The window server and the panel run at the same rate, so
+ * a delay of a frame or two, once there, never went away: every surface was then in use, the window server waited for one, and
+ * every fourth refresh had nothing new, until the screen was next switched off (79 % of the refreshes instead of 98).
+ */
+static uint32_t gSkipLate = 1, gSkipped;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_aside, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfaceClearAside, 0, "kept surfaces are cleared off the display's thread");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_cleared, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfacesCleared[0], 0, "kept surfaces cleared");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_cleared_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfacesCleared[1], 0, "and the microseconds it took");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_skip, CTLFLAG_RW | CTLFLAG_LOCKED, &gSkipLate, 0, "a late frame is left out when the next is ready");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_skipped, CTLFLAG_RD | CTLFLAG_LOCKED, &gSkipped, 0, "frames left out so");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, frames, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_frames, "A",
     "the last frames: ms, tenths of ms since the one before, of waiting for the GPU, since the last touch");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, fps, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_fps, "A",
@@ -682,6 +753,7 @@ public:
 	uint32_t        fStatOnBeat;            /* frames that waited for a refresh, and for how long together */
 	uint64_t        fStatBeatWait;
 	uint32_t        fStatSurfaces[8];       /* the first different surfaces the bottom layer was given */
+	uint32_t        fFlipSwap;              /* the swap given to the display last */
 	uint32_t        fStatHeld, fStatLost;   /* swaps that waited for the one before; that gave up waiting */
 	uint64_t        fSwapTime;              /* when the last swap was handed over */
 	uint32_t        fStatSwapsLate;         /* swaps that came more than a refresh and a quarter after the one before (and no pause) */
@@ -762,6 +834,7 @@ public:
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	bool skipLate(const uint8_t * swap);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
@@ -1006,6 +1079,7 @@ IOMobileFramebuffer::presentAt(const uint8_t * swap, uint64_t at)
 
 	gWanted[swapWord(swap, SWAP_ID) % WANTED_LOG].at = at;
 	gWanted[swapWord(swap, SWAP_ID) % WANTED_LOG].swap = swapWord(swap, SWAP_ID);
+	stage(swapWord(swap, SWAP_ID), STAGE_WANTED, at != 0 ? at - (mach_continuous_time() - mach_absolute_time()) : 0);
 	if (gBook == NULL) {
 		present(swap);
 		return kIOReturnSuccess;
@@ -1526,6 +1600,7 @@ IOMobileFramebuffer::flipStart(void)
 			fPending = FLIP_NONE;
 			fScanoutOK = true;
 			fZumaScanout = true;
+			gSurfaceClearAside = 1;
 			printf("MiniIOMobileFramebuffer: zuma zero-copy scanout active: %u slots for %ux%u -> %ux%u (DPP0 scaler)\n",
 			    scanSlots, fWidth, fHeight, fPanelWidth, fPanelHeight);
 			return;
@@ -1818,6 +1893,8 @@ IOMobileFramebuffer::flipSettle(void)
 
 		if (fPending != FLIP_NONE || fPendingSurface != NULL) {
 			bool taken = hakios_zuma_scanout_settle(&zerr);
+
+			stage(fFlipSwap, STAGE_TAKEN, mach_absolute_time());
 
 			fStatFlushLate += !taken;
 			if (fFrontSurface != NULL) {
@@ -2814,6 +2891,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 
 	uint64_t now = mach_absolute_time(), period, pause;
 
+	stage(swapWord(swap, SWAP_ID), STAGE_END, now);
 	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
 	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
@@ -2910,8 +2988,48 @@ IOMobileFramebuffer::presenter(void)
 				MiniIOSurfaceDrop(surfaces[layer]);
 			}
 		}
-		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
+		if (!gSurfaceClearAside) {
+			MiniIOSurfaceClearKept();       /* (the next frame is some milliseconds away) */
+		}
 	}
+}
+
+/*
+ * Whether SWAP, the first of the queue, is left out: it would come a refresh or more after the time it was made for, and the one
+ * after it is drawn already. Its place in the queue is given back then.
+ */
+bool
+IOMobileFramebuffer::skipLate(const uint8_t * swap)
+{
+	const uint32_t id = swapWord(swap, SWAP_ID);
+	const uint64_t wanted = gWanted[id % WANTED_LOG].at;
+	bool ready = false;
+
+	/* (the refresh it can have is most of one away: a frame in time is here some milliseconds before its time) */
+	if (!gSkipLate || !fZumaScanout || gBookOn || gWanted[id % WANTED_LOG].swap != id || wanted == 0 ||
+	    mach_continuous_time() < wanted + usToAbs(1000000 / refreshHz() / 4)) {
+		return false;
+	}
+	IOLockLock(fSwapLock);
+	if (fSwapsWaiting > 1) {
+		const unsigned next = (fSwapFirst + 1) % SWAP_QUEUE;
+
+		ready = true;
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			MiniIOSurface * s = fSwapSurfaces[next][layer];
+
+			ready = ready && (s == NULL || (s->gpuBusy == 0 && MiniIOSurfaceDrawn(s, 0)));
+		}
+		if (ready) {
+			fSwapFresh[next] |= fShowFresh;         /* (the layers only this one gave anew) */
+			fSwapFirst = next;
+			fSwapsWaiting--;
+			gSkipped++;
+			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+		}
+	}
+	IOLockUnlock(fSwapLock);
+	return ready;
 }
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
@@ -3015,6 +3133,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	fStatWaiting += mach_absolute_time() - began;
+	stage(swapWord(swap, SWAP_ID), STAGE_GPU, mach_absolute_time());
+	if (gSkipLate && fZumaScanout && fFlipCount != 0 && fGraphics) {
+		IOLockLock(fLock);
+		flipSettle();           /* (the frame before is on the panel: what is queued by now can be told) */
+		IOLockUnlock(fLock);
+		if (skipLate(swap)) {
+			return;
+		}
+	}
 	began = ready = mach_absolute_time();
 	if (gOnTheBeat) {
 		uint64_t period, aim, next;
@@ -3306,6 +3433,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fBackBuffer = NULL;
 		fComposing = false;
 	}
+	stage(fShowSwap, STAGE_FLIP, mach_absolute_time());
+	fFlipSwap = fShowSwap;
 	if (scanned != NULL) {
 		flipShowSurface(scanned, scannedAt);
 	} else if (flipTo != FLIP_NONE) {
@@ -3585,6 +3714,7 @@ hakios_fb_swap_shown(uint32_t swap, uint64_t at, uint64_t refresh, uint64_t aske
 	gShownLogNext = (gShownLogNext + 1) % FRAME_LOG;
 	before = refresh;
 	gBookGlass = swap;
+	stage(swap, STAGE_SHOWN, at);
 	if (gInfoLock != NULL) {
 		IOLockLock(gInfoLock);
 		if (gInfoClient != NULL) {
@@ -3855,6 +3985,7 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			return kIOReturnBadArgument;
 		}
 		out[0] = OSIncrementAtomic(&fOwner->fSwapID) + 1;
+		stage((uint32_t) out[0], STAGE_BEGIN, mach_absolute_time());
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 

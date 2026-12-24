@@ -117,7 +117,15 @@ static volatile uint8_t *dma_l0, *dpp0, *scl_coef, *sramc_l0, *hdr_comm_l0;
 static lck_grp_t *zd_grp;
 static lck_mtx_t *zd_lock;
 static uint32_t zd_hz = 60;             /* the rate last set (60: ABL's) */
-static uint32_t zd_dbv;                 /* the brightness last sent (0: none yet, or dark) */
+static uint32_t zd_dbv;                 /* the brightness last asked for (0: none yet, or dark) */
+/*
+ * The link to the panel takes a command between two readouts only, so one sent at any time held zd_lock for up to a refresh, and
+ * with it the next frame: with the automatic brightness on its way every third to eighth frame of a scrolling page came a refresh
+ * late, and the frames after it too (2026-12-25). The refresh thread sends the last one asked for, right after a readout.
+ */
+static bool zd_dbv_new;
+static uint32_t zd_dbv_aside = 1, zd_dbv_asked, zd_dbv_sent;
+static uint32_t zd_lock_waited, zd_lock_most;   /* us frames waited for zd_lock (hakios_zuma_scanout_flip()): all, the longest */
 
 /* Exynos DPP0 8-tap horizontal and 4-tap vertical polyphase filter coefficients (cal_common/exynos_dpp_coef.h,
  * first 9 phases; hardware mirrors phases 9..15). Covers upscaling (sel 0) and downscaling up to 1.6x (sel 1..3). */
@@ -506,11 +514,20 @@ zd_brightness(uint32_t level)
 	c[1] = (uint8_t)(dbv >> 8);
 	c[2] = (uint8_t)dbv;
 	lck_mtx_lock(zd_lock);
-	r = zd_aod ? 0 : dcs(c, 3);             /* (always-on: sent when the panel leaves that mode) */
-	lck_mtx_unlock(zd_lock);
-	if (r == 0) {
+	zd_dbv_asked++;
+	if (zd_dbv_aside && zd_scanout_ok && zd_vblank_ready) {
 		zd_dbv = dbv;
+		zd_dbv_new = true;
+		r = 0;
+	} else {
+		r = zd_aod ? 0 : dcs(c, 3);     /* (always-on: sent when the panel leaves that mode) */
+		if (r == 0) {
+			zd_dbv = dbv;
+			zd_dbv_new = false;
+			zd_dbv_sent++;
+		}
 	}
+	lck_mtx_unlock(zd_lock);
 	{
 		static uint32_t told;
 
@@ -621,6 +638,18 @@ hakios_display_state(uint32_t *dbv, uint32_t *hz)
 	*hz = zd_hz;
 }
 
+/* the brightness asked for since the last one sent. Lock held, no frame on the link. */
+static void
+zd_send_dbv(void)
+{
+	const uint8_t dbv[3] = { 0x51, (uint8_t)(zd_dbv >> 8), (uint8_t)zd_dbv };
+
+	if (zd_dbv_new && !zd_aod && dcs(dbv, 3) == 0) {
+		zd_dbv_new = false;
+		zd_dbv_sent++;
+	}
+}
+
 static void
 zd_power_commands(void)
 {
@@ -629,6 +658,9 @@ zd_power_commands(void)
 
 	if (zd_want_on == zd_sent_on) {
 		return;
+	}
+	if (!zd_panel_asleep) {
+		zd_send_dbv();
 	}
 	if (!zd_want_on) {
 		command = 0x28;
@@ -669,6 +701,7 @@ zd_power_commands(void)
 		zd_panel_asleep = false;
 		zd_wakes++;
 		printf("zdisp: panel awake (%u times)\n", zd_wakes);
+		zd_send_dbv();
 	}
 	command = 0x29;
 	error = dcs(&command, 1);
@@ -818,11 +851,17 @@ zd_vblank_main(__unused void *argument, __unused wait_result_t result)
 			if (applied) {
 				zd_last_apply = now;
 			}
+			if (zd_dbv_new && zd_sent_on && done) {
+				zd_send_dbv();
+			}
 		}
 		pending = zd_flip_valid || zd_want_on != zd_sent_on || (zd_sent_on && zd_aod_want != zd_aod);
 		lck_mtx_unlock(zd_lock);
 		if (shown != 0) {
 			/* (never a time still to come: CoreAnimation takes none) */
+			extern void hakios_fb_swap_written(uint32_t swap, uint64_t at);
+
+			hakios_fb_swap_written(shown, zd_last_apply);
 			hakios_fb_swap_shown(shown, zd_vblank_phase != 0 ? MIN(zd_vblank_phase, now) : now, zd_vblank_count, asked);
 		}
 
@@ -1051,12 +1090,18 @@ void
 hakios_zuma_scanout_flip(uint32_t pa, uint32_t w, uint32_t h, uint32_t stride, uint32_t swap)
 {
 	extern void hakios_crumb(uint32_t place, uint32_t a, uint32_t b);
+	uint64_t asked;
+	uint32_t waited;
 
 	hakios_crumb(38, pa, swap);
 	if (!zd_scanout_ok) {
 		return;
 	}
+	asked = mach_absolute_time();
 	lck_mtx_lock(zd_lock);
+	waited = (uint32_t)zd_abs_us(mach_absolute_time() - asked);
+	zd_lock_waited += waited;
+	zd_lock_most = MAX(zd_lock_most, waited);
 	wr(dma_l0, RDMA_IRQ, (rd(dma_l0, RDMA_IRQ) & 0xFFFFu) | IDMA_ERR_IRQ_MASK);
 	wr(dpp0, DPP_COM_IRQ_STATUS, DPP_CFG_ERROR_IRQ);
 	zd_flips_replaced += zd_flip_valid;
@@ -1194,6 +1239,12 @@ sysctl_panel_te_hz SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, panel_te_hz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_panel_te_hz, "I",
     "the panel's TE pulses a second, measured over 250 ms");
+
+SYSCTL_UINT(_kern_hakios, OID_AUTO, dbv_aside, CTLFLAG_RW | CTLFLAG_LOCKED, &zd_dbv_aside, 0, "brightness is sent by the refresh thread");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, dbv_asked, CTLFLAG_RD | CTLFLAG_LOCKED, &zd_dbv_asked, 0, "brightnesses asked for");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, dbv_sent, CTLFLAG_RD | CTLFLAG_LOCKED, &zd_dbv_sent, 0, "brightnesses sent to the panel");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, disp_waited, CTLFLAG_RD | CTLFLAG_LOCKED, &zd_lock_waited, 0, "us frames waited for the display's lock");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, disp_waited_most, CTLFLAG_RW | CTLFLAG_LOCKED, &zd_lock_most, 0, "the longest of them");
 
 bool hakios_zuma_display_aod(uint32_t level);
 bool
