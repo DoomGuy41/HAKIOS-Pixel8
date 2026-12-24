@@ -35,7 +35,7 @@ Checked on one phone, a Pixel 8 with 128 GB.
 | Cameras | Works: photo, Live Photo, film to 4K at 30 fps; main, ultra-wide, front; autofocus | `zuma_camera*.c`, `components/camera` |
 | Video | Works: H.264, HEVC, VP9 decoded, H.264 and HEVC encoded in hardware; AV1 in software | `zuma_mfc.c`, `components/video` |
 | Battery | Works: charging, USB Power Delivery, battery page in Settings | `zuma_battery.c` |
-| Motion, compass, light, lift to wake | Works, with [your phone's own calibration](docs/BUILDING.md#sensors) | `zuma_usf.c` |
+| Motion, compass, light, lift to wake | Works, with the phone's own calibration, [read from its `persist` partition](docs/BUILDING.md#sensors) | `zuma_usf.c`, `persist_core.h` |
 | USB | Works: pairing, photos to a PC, SSH over the cable | `zuma_usbmux*.c`, `zuma_ptp.c` |
 | Safari, YouTube, screen recording | Works | |
 | Sileo and tweaks | Works: rootless Procursus, ElleKit, settings pages, safe mode. Many tweaks refuse iOS 26 themselves | `components/tweaks` |

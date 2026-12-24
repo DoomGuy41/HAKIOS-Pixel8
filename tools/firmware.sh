@@ -55,8 +55,10 @@ get "$VI" /etc/gnss/gps.xml "$G/gps.xml"
 sed -i -e 's/SuplSslMethod="TLSv1_2"/SuplSslMethod="SSLv23"/' -e 's/IgnoreInjectedSystemTime="true"/IgnoreInjectedSystemTime="false"/' \
 	-e 's/SensorsMask="0x244"/SensorsMask="0x0"/' "$G/gps.xml"
 
-# --- sensors: this phone's own calibration, if it has been recorded (docs/BUILDING.md, "Sensors")
-if [ -f "$F/sensors/p8usf_data.h" ]; then python3 -I "$R/tools/usfpack.py" "$F/sensors/p8usf_data.h" "$T/usf.bin"
-else echo "firmware.sh: no firmware/sensors/p8usf_data.h: no motion, light or proximity sensors (docs/BUILDING.md, "Sensors")" >&2; fi
+# --- sensors: Google's registry for the sensor hub. The phone's own calibration is not taken: the driver reads it from the phone
+for f in shiba_common shiba_proto_1_1 shiba_proto_1_0 shiba_evt shiba_evt_win shiba_dvt append/motion_state append/power; do
+	mkdir -p "$V/registry/append"; get "$VI" "/etc/sensors/registry/$f.reg" "$V/registry/$f.reg"
+done
+python3 -I "$R/tools/usfgen.py" "$V/registry" "$T/usf.bin"
 chmod -R u=rwX,go=rX "$F"
 echo "firmware.sh: $(ls "$T" | wc -l) files in firmware/fw ($(du -sh "$T" | cut -f1)), $(ls "$G" | wc -l) in firmware/gnss"

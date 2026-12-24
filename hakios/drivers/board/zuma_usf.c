@@ -10,8 +10,9 @@
  * The messages are FlatBuffers in FlatBuffers: UsfMsg { type: 1 request, 2 answer, 3 a part of a long one, 4 batch, 5 event, 9 samples;
  * payload }, a request's payload UsfMsgReq { request (3 server by id, 8 start sampling, 21-24 registry), number, server, payload }.
  * The hub needs its registry (which chip on which bus, how it is turned) and this phone's factory calibration before it starts
- * a chip: Android's own setup messages, recorded on this phone, are sent as they are (/fw/usf.bin: tools/usfpack.py, never
- * committed). Then START for each sensor: a recorded request with the server, type and period put in.
+ * a chip. /fw/usf.bin has the messages Android sends, with the registry's scripts out of Google's vendor partition
+ * (tools/usfgen.py); where they say so (kind 5) this driver adds the calibration, read from the phone's own persist partition,
+ * /sensors/registry (each .reg a script too). Without it the sensors work uncalibrated. Then START for each sensor: a recorded request with the server, type and period put in.
  * What the messages are was worked out for WinOnP8 (win/sensor/p8sensor.c, the user's); a sample batch is
  *   u32 1, u16 type, ..., u16 at 14: count (10 bits) | dimensions << 10; then for each sample 8 bytes of time and dimensions floats.
  * Units: m/s2 on Android's axes (x right, y up, z out of the screen, +9.81 on the side that is up), which are Darwin's with the
@@ -30,8 +31,10 @@
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <sys/board/motion.h>
+#include "persist_core.h"
 
 extern void IOSleep(unsigned int milliseconds);
+extern int hakios_zufs_read_block(const char *name, uint64_t block, uint8_t *dst, uint64_t *blocks);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern void hakios_als_report(uint32_t millilux, const char *source);
 extern void hakios_zuma_aod_light(uint32_t mlx);         /* zuma_display.c: the always-on display's light */
@@ -355,6 +358,80 @@ record(uint32_t *at, uint32_t *len, uint32_t *ch, uint32_t *kind)
 	*kind = r[3];
 	*at += 4 + *len;
 	return r + 4;
+}
+
+/* ---- the phone's own calibration ---- */
+
+static uint32_t cal_number;             /* the messages' numbers go on from the registry's */
+static uint32_t cal_refused;
+
+static void
+put32(uint8_t **p, const uint32_t *w, uint32_t n)
+{
+	memcpy(*p, w, 4 * n);
+	*p += 4 * n;
+}
+
+/* one script to the hub's registry, whole or in parts of CAL_PART as Android sends it */
+#define CAL_PART        940u
+static void
+cal_send(const char *name, const uint8_t *text, uint32_t bytes)
+{
+	static uint8_t whole[PC_FILE_MAX + 128], part[CAL_PART + 80];
+	const uint32_t data = (bytes + 1 + 3) & ~3u, reg = 28 + data, load = 40 + reg, all = 28 + load;
+	const uint32_t head[] = { 12, 0x000c0008, 0x00080004, 8, 1, 4, load,
+		16, 0x0014000c, 0x000c0008, 0x00100004, 12, 5, 0x18, cal_number++, 4, reg,
+		12, 0x000c0008, 0x00040008, 8, 0x00036100, 4, bytes + 1 };
+	uint8_t *p = whole;
+	int e = 0;
+
+	bzero(whole, sizeof(whole));
+	put32(&p, head, sizeof(head) / 4);
+	memcpy(p, text, bytes);
+	if (all <= CAL_PART) {
+		e = ask(0, whole, all + 4, 1200);       /* (Android's have four bytes more too) */
+	}
+	for (uint32_t at = 0; all > CAL_PART && at < all; at += CAL_PART) {
+		const uint32_t n = MIN(all - at, CAL_PART), more = at == 0 ? 36 : 40;
+		const uint32_t outer[] = { 12, 0x000c0008, 0x00080004, 8, 3, 4, more + n };
+		const uint32_t first[] = { 16, 0x0010000c, 0x00040008, 0x000c0000, 12, all, 1, 4, n };
+		const uint32_t next[] = { 16, 0x0014000c, 0x0008000c, 0x00100004, 12, at, all, 1, 4, n };
+
+		bzero(part, sizeof(part));
+		p = part;
+		put32(&p, outer, 7);
+		put32(&p, at == 0 ? first : next, more / 4);
+		memcpy(p, whole + at, n);
+		e = ask(0, part, 28 + more + n + 4, at + n == all ? 1200 : 0);
+	}
+	if (e != 0) {
+		cal_refused++;
+		printf("usf: %s: %d\n", name, e);
+	}
+}
+
+static int
+cal_read(uint64_t block, uint8_t *to)
+{
+	return hakios_zufs_read_block("persist", block, to, NULL);
+}
+
+static void
+calibration(void)
+{
+	static struct pc state;                 /* (32 KB: too much for the stack) */
+	struct pc *c = &state;
+	uint64_t blocks = 0;
+	int e = hakios_zufs_read_block("persist", 0, c->work, &blocks);
+
+	if (e == 0) {
+		c->read = cal_read;
+		c->file = cal_send;
+		c->blocks = (uint32_t)MIN(blocks, UINT32_MAX);
+		e = persist_files(c, "/sensors/registry");
+	}
+	printf("usf: the phone's calibration: %d, %u files, %u not taken%s\n", e, c->files, cal_refused,
+	    e == 0 && c->files != 0 ? "" : " (sensors uncalibrated)");
 }
 
 /* START: the recorded request with its server (0x30), number (0x38), type (0x6c) and period in ns (0x7c) */
@@ -753,6 +830,9 @@ usf_thread(__unused void *arg, __unused wait_result_t w)
 	while ((r = record(&at, &len, &ch, &kind)) != NULL) {
 		if (kind == 2) {
 			ready = ask(ch, r, len, 300) == 0;
+		} else if (kind == 5 && !ready) {
+			cal_number = len >= 4 ? u32(r) : 0;
+			calibration();
 		} else if (kind <= 1 && !ready) {
 			const int e = ask(ch, r, len, kind == 1 ? 1200 : 0);
 

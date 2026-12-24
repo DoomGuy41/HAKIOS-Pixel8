@@ -17,7 +17,7 @@ photos, the eSIM's codes. Keep Google's [factory image](https://developers.googl
 ```sh
 sudo apt install build-essential git curl python3 python3-venv perl rsync xz-utils zstd unzip 7zip flex bison m4 gawk \
   autoconf automake pkg-config clang lld llvm llvm-21-dev libclang-21-dev libclang-cpp21-dev libclc-21-dev libllvmspirvlib-21-dev \
-  spirv-tools glslang-tools libdrm-dev zlib1g-dev libssl-dev uuid-dev meson ninja-build cmake gcc-aarch64-linux-gnu acpica-tools nasm \
+  spirv-tools spirv-tools-dev glslang-tools libdrm-dev libexpat1-dev zlib1g-dev libssl-dev uuid-dev meson ninja-build cmake gcc-aarch64-linux-gnu acpica-tools nasm \
   qemu-user apfsprogs e2fsprogs mkbootimg android-sdk-libsparse-utils fastboot openssh-client usbmuxd
 ```
 
@@ -50,15 +50,12 @@ This fills `firmware/`, which git ignores. Never publish it.
 
 ### Sensors
 
-The motion, compass, light, proximity and step sensors sit behind Google's sensor hub, which has to be given its settings and **your phone's own
-factory calibration**. We recorded what Android sends it and replay that. The recording belongs to one phone, so there is none here, and there is **no
-ready-made tool** for yours yet:
+The motion, compass, light, proximity and step sensors sit behind Google's sensor hub. It is given Google's registry (which chip is where;
+`tools/usfgen.py` makes `usf.bin` of it, the same for every Pixel 8) and **your phone's own factory calibration**, which the driver reads by itself at every
+start from the phone's `persist` partition (`/sensors/registry`, F2FS or ext4, never written). Nothing has to be recorded, and Android need not be rooted.
 
-- Record under Android, with root: [`usftrace.c`](https://github.com/DoomGuy41/WindowsPixel8/tree/main/de/src/usf) preloaded into the sensor
-  service writes down what goes through `/dev/acd-com.google.usf` and `/dev/acd-com.google.usf.non_wake_up`.
-- Turn it into `firmware/sensors/p8usf_data.h`; `tools/usfpack.py` shows the arrays it reads. Run `tools/firmware.sh` again.
-
-Without that file everything else works, but the screen does not rotate, dim or wake when lifted.
+`sctl kern.hakios.usf` shows what the sensors say; the kernel's log has `usf: the phone's calibration: 0, 7 files, 0 not taken`. With another number than 0, or no
+files, the sensors work without calibration. **Never erase `persist`**: no factory image brings that calibration back.
 
 ## 3. The build
 
@@ -84,7 +81,7 @@ Without that file everything else works, but the screen does not rotate, dim or 
 **256 GB model:** the partition is larger. Ask with `fastboot getvar partition-size:userdata`, divide by 4096 and set it for every step, e.g.
 `export USERDATA_BLOCKS=$((0x... / 4096))`. Only the 128 GB model has been tried.
 
-`out/boot.img` holds your SSH host key and your sensors' calibration, and `out/userdata.simg` Apple's system: keep both to yourself.
+`out/boot.img` holds your SSH host key, and `out/userdata.simg` Apple's system: keep both to yourself.
 
 ## 4. Flashing
 

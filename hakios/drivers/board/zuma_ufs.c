@@ -980,6 +980,21 @@ static const struct cdevsw zufs_cdevsw = {
 	.d_type       = D_DISK,
 };
 
+/* One 4 KB block of the partition NAME, read only (zuma_usf.c: Google's "persist"); BLOCKS, if asked for, how many it has. */
+int
+hakios_zufs_read_block(const char *name, uint64_t block, uint8_t *dst, uint64_t *blocks)
+{
+	for (uint32_t i = 0; i < nzparts; i++) {
+		if (strcmp(zparts[i].name, name) == 0) {
+			if (blocks != NULL) {
+				*blocks = zparts[i].count;
+			}
+			return block < zparts[i].count ? zufs_read(zparts[i].first + block, 1, dst) : EINVAL;
+		}
+	}
+	return ENOENT;
+}
+
 /* ---- the partition tables ---- */
 
 static uint8_t gpt_buf[BS * 8];
