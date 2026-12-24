@@ -7,8 +7,8 @@ Pixel's hardware here, starts Apple's own system from the phone's storage: launc
 This repository holds **source code only**. Apple's system, Google's firmware and Broadcom's programs are not in it: you take them from
 your own IPSW and your phone's factory image, with the scripts here. How to build: **[docs/BUILDING.md](docs/BUILDING.md)**.
 
-**An installer with a window**, for Windows, macOS and Linux, with nothing to build: [Pixel8-ios-flasher](https://github.com/DoomGuy41/Pixel8-ios-flasher) (its first
-release is being prepared). Its images have run on the phone; a whole installation with it has not been done yet.
+**An installer with a window**, for Windows, macOS and Linux, with nothing to build: [Pixel8-ios-flasher](https://github.com/DoomGuy41/Pixel8-ios-flasher) ([download](https://github.com/DoomGuy41/Pixel8-ios-flasher/releases),
+experimental). Its images have run on the phone; a whole installation with it has not been done yet.
 
 > **Read this first.** It is an experiment, for people who can recover a phone with `fastboot`. It needs an unlocked bootloader and
 > **erases everything on the phone** (`userdata`). Only `boot_a` and `userdata` are written, so going back to Android is flashing the
