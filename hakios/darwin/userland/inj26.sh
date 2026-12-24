@@ -100,6 +100,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-battery.dylib -framework Co
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-powerlog.dylib -lobjc -o "$O/libhakios-powerlog.dylib" "$RN/userland/inject_powerlog.c"
 # imagent: the RCS plug-in kept from loading; with no telephony it spun at 150 % CPU (darwin/userland/inject_imagent.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-imagent.dylib -lobjc -o "$O/libhakios-imagent.dylib" "$RN/userland/inject_imagent.c"
+# Safari's pages: focus() on a focused field without a layout pass per call, as WebKit 625 (darwin/userland/inject_webcontent.c)
+$DYN -O2 -fvisibility=hidden -dynamiclib -install_name /hakios/lib/libhakios-webcontent.dylib -framework CoreFoundation -o "$O/libhakios-webcontent.dylib" "$RN/userland/inject_webcontent.c"
 # HEIC pictures written as PNG: no HEVC encoder that can make one (darwin/userland/inject_heic.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-heic.dylib -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o "$O/libhakios-heic.dylib" "$RN/userland/inject_heic.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-backlight.dylib" "$RN/../components/brightness/inject_backlight.c"

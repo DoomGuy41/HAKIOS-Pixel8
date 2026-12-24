@@ -486,6 +486,8 @@ echo "/hakios/lib/libhakios-heic.dylib @apps SpringBoard PosterBoard chronod ico
 # photos): it answers every call with an error (src: components/apple-id/first-generation/inject_fairplay.c)
 echo "/hakios/lib/libhakios-fairplay.dylib fairplayd.H2" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-video.dylib videocodecd mediaplaybackd cameracaptured" >> $T/etc/inject.conf
+# Safari's pages: focus() on a focused field as WebKit 625 does it (src: darwin/userland/inject_webcontent.c)
+echo "/hakios/lib/libhakios-webcontent.dylib com.apple.WebKit.WebContent" >> $T/etc/inject.conf
 # Safari's media process: no AV1 for streaming sites (src: components/video/inject_webkit_av1.m)
 echo "/hakios/lib/libhakios-webav1.dylib com.apple.WebKit.GPU" >> $T/etc/inject.conf
 # The App Store's request signature (SAP, "Mescal") from sapd on the phone (tools/sapd, started by rc.jobs;

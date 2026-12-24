@@ -31,6 +31,13 @@
  */
 #define __ARM_PAN_AVAILABLE__     1
 
+/*
+ * PSTATE.SSBS = 1 in programs and in the kernel, as Linux and Apple's own cores have it: a load may pass older stores
+ * whose address is not known yet. With 0 (what an ARMv8.0 kernel leaves) every load waits for them. Cores without
+ * FEAT_SSBS ignore the bits; `msr SSBS` in cswitch.s wants a core that has it (A76, A55 r1 and later).
+ */
+#define HAS_ARM_FEAT_SSBS2        1
+
 #define __ARM_ARCH__              8
 #define __ARM_VMSA__              8
 #define __ARM_VFP__               4

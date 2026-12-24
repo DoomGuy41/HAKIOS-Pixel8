@@ -634,6 +634,27 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		__builtin_arm_wfi();
  #endif
  
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -64,7 +64,7 @@
+ 	ldrh	w$1, [x$1, EXT(gARM_FEAT_SSBS)@pageoff]
+ 	cbz		x$1, 1f
+ #endif
+-	mrs		x$1, SSBS
++	mrs		x$1, S3_3_C4_C2_6			// SSBS, by number: the assembler knows the name only with +ssbs
+ 	lsr     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
+ 	strb	w$1, [$0, SS64_KERNEL_SSBS]
+ 1:
+@@ -133,7 +133,7 @@
+ #endif // APPLEVIRTUALPLATFORM
+ 	ldrb	w$1, [$0, SS64_KERNEL_SSBS]
+ 	lsl     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
+-	msr		SSBS, x$1
++	msr		S3_3_C4_C2_6, x$1
+ 1:
+ #endif // HAS_ARM_FEAT_SSBS2
+ #if HAS_MTE
 diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 --- a/osfmk/arm64/kpc.c
 +++ b/osfmk/arm64/kpc.c
@@ -1800,6 +1821,19 @@ diff --git a/osfmk/arm64/pac_asm.h b/osfmk/arm64/pac_asm.h
  
  /*
   * For pacga diversification we always put the tag type in the
+diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -1012,6 +1012,9 @@ machine_stack_attach(thread_t thread,
+ 	savestate->fp = 0;
+ 	savestate->sp = (uint64_t)kstackptr;
+ 	savestate->pc_was_in_userspace = false;
++#if HAS_ARM_FEAT_SSBS2
++	savestate->ssbs = 1;    /* (a kernel thread never comes in through an exception, which would set it) */
++#endif
+ #if defined(HAS_APPLE_PAC)
+ 	/* Sign the initial kernel stack saved state */
+ 	uint64_t intr = ml_pac_safe_interrupts_disable();
 diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
 --- a/osfmk/arm64/proc_reg.h
 +++ b/osfmk/arm64/proc_reg.h
@@ -1867,6 +1901,19 @@ diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
  
  #define SCTLR_PAC_KEYS_ENABLED    (SCTLR_PACIA_ENABLED | SCTLR_PACIB_ENABLED | SCTLR_PACDA_ENABLED | SCTLR_PACDB_ENABLED)
  #endif /* defined(HAS_APPLE_PAC) */
+@@ -721,8 +755,12 @@
+ #define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
+ #else
+ #define SCTLR_EIS_DEFAULT         (SCTLR_EIS)
++#if HAS_ARM_FEAT_SSBS2
++#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
++#else
+ #define SCTLR_DSSBS_DEFAULT       (0)
+ #endif
++#endif
+ 
+ #if ERET_IS_NOT_CONTEXT_SYNCHRONIZING
+ #define SCTLR_EOS_DEFAULT         (0)
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
