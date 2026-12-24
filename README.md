@@ -8,7 +8,7 @@ This branch holds **source code only**. Apple's system, Google's firmware and Br
 your own IPSW and your phone's factory image, with the scripts here. How to build: **[docs/BUILDING.md](docs/BUILDING.md)**.
 
 **An installer with a window**, one file for Windows, macOS or Linux, with nothing to build: [Pixel8-ios-flasher](https://github.com/DoomGuy41/Pixel8-ios-flasher) ([download](https://github.com/DoomGuy41/Pixel8-ios-flasher/releases),
-experimental). Its images have run on the phone; a whole installation with it has not been done yet. It fetches our compiled kernel, drivers and
+experimental): a whole installation with it, from stock Android on Windows, has been done on one phone. It fetches our compiled kernel, drivers and
 libraries from the [`prebuilt`](https://github.com/DoomGuy41/HAKIOS-Pixel8/tree/prebuilt) branch of this repository.
 
 [![The installer](https://raw.githubusercontent.com/DoomGuy41/Pixel8-ios-flasher/main/docs/prepare.png)](https://github.com/DoomGuy41/Pixel8-ios-flasher)
@@ -41,7 +41,7 @@ Checked on one phone, a Pixel 8 with 128 GB.
 | Motion, compass, light, lift to wake | Works, with the phone's own calibration, [read from its `persist` partition](docs/BUILDING.md#sensors) | `zuma_usf.c`, `persist_core.h` |
 | USB | Works: pairing, photos to a PC, SSH over the cable | `zuma_usbmux*.c`, `zuma_ptp.c` |
 | Safari, YouTube, screen recording | Works | |
-| Sileo and tweaks | Works: rootless Procursus, ElleKit, settings pages, safe mode. Many tweaks refuse iOS 26 themselves | `components/tweaks` |
+| Sileo and tweaks | Works: the phone installs Sileo by itself at its first network connection (rootless Procursus, ElleKit; [how to refuse it](docs/BUILDING.md#5-after-the-first-start)); settings pages, safe mode. Many tweaks refuse iOS 26 themselves | `components/tweaks` |
 
 ## Written, not proven
 
@@ -116,8 +116,8 @@ This stands on other people's work.
 - **Google's** open kernel modules for the Tensor, the reference for the hardware, and the UFS calibration code; **GrapheneOS**: images.
 - **Apple**: XNU and its open-source releases.
 - **blacktop** ([ipsw](https://github.com/blacktop/ipsw)); **[theos](https://github.com/theos/theos)**; **eafer** (apfsprogs, libzbitmap); **Eric Biggers** (libdeflate); **majd**
-  ([ipatool](https://github.com/majd/ipatool)) and the **Unicorn** engine; **dropbear** and **mksh**; **libimobiledevice** (usbmuxd).
-- **Procursus**, **Sileo** (coolstar and the Sileo team), **ElleKit** (evelyneee): fetched from their own servers, not included.
+  ([ipatool](https://github.com/majd/ipatool), MIT) and the **[Unicorn](https://github.com/unicorn-engine/unicorn)** engine (GPLv2), the request signer; **dropbear** and **mksh**; **libimobiledevice** (usbmuxd).
+- **Procursus**, **Sileo** (coolstar and the Sileo team), **ElleKit** (evelyneee): fetched by the phone from their own servers, not included. **zstd**'s small decoder (Meta, BSD) unpacks them.
 - **DoomGuy41**: the UEFI and the Pixel 8 port. Written with [Claude Code](https://claude.com/claude-code).
 
 Something of yours without your name, or not as you want it? Open an issue and it will be put right.
