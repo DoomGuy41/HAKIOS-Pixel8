@@ -110,6 +110,8 @@ for t in mig migcom tcsh unifdef unzbm; do link "$RD/host/bin/$t" host/bin/$t; d
 GAWK=$(command -v gawk) || die "GNU awk (gawk) is needed: the kernel's syscall table is generated with it"
 link "$GAWK" host/bin/awk
 link tcsh host/bin/csh
+# the builder in the kernel's version string (config/newvers.pl asks whoami): not the name of whoever compiles it
+rm -f host/bin/whoami; printf '#!/bin/sh\necho hakios\n' > host/bin/whoami; chmod 755 host/bin/whoami
 # kernel/deps' wrappers, and the iig and clang wrappers of this release (kernel/host: xnu-12377's DriverKit
 # headers, and the Apple-only flags xnu-12377 adds)
 for t in codesign install plutil sw_vers xcrun; do link "$BD/host/bin/$t" host/bin/$t; done
