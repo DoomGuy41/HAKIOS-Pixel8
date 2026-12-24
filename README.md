@@ -67,8 +67,9 @@ Checked on one phone, a Pixel 8 with 128 GB.
 | Deep sleep of the whole chip | Written; off, it disturbs Wi-Fi |
 | Updating a package with Sileo's own button | Not tried (`apt` works) |
 
-**Speed.** The interface runs at 100 to 120 frames a second on the Home Screen, with drops in Spotlight (50 to 83) and Control Center
-(67 to 100), measured on a warm phone soon after a boot. The first minute or two after a boot are busy. Speedometer 3.1 in Safari gives 8.9; a
+**Speed.** The interface runs at 120 Hz. Of the refreshes with something moving, this share had a new picture (warm phone, three rounds each): opening
+Control Center 96 %, closing it 95 %, opening Spotlight 92 %, closing it 80 %, opening the notifications 71 %, closing them 97 %. Closing Spotlight and opening the
+notifications still stutter. The first minute or two after a boot are busy. Speedometer 3.1 in Safari gives 8.9; a
 real iPhone 15 Pro gives 45.
 
 ## How it fits together
