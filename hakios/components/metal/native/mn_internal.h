@@ -333,6 +333,7 @@ struct mn_device {
 	uint64_t stats_last_ns;
 	_Atomic uint64_t stat_cbs;
 	_Atomic uint64_t stat_draws;
+	_Atomic uint64_t stat_hidden;           /* ... of which taken back, a later one covering them (mn_pass_hide) */
 	_Atomic uint64_t stat_passes;
 	_Atomic uint64_t stat_encode_ns;
 	_Atomic uint64_t stat_gpu_ns;
@@ -485,6 +486,7 @@ struct mn_program {
 	struct mn_stage *fs;
 	unsigned color_format;
 	unsigned samples;
+	int8_t plain_position;          /* mn_plain_position (0: not asked yet) */
 	bool no_raster;                 /* rasterizationEnabled = NO: run for what its vertex function writes */
 	bool alpha_to_coverage;
 	struct mn_vattr vattr[MN_MAX_VATTR];
@@ -555,8 +557,17 @@ struct mn_queue {
 	unsigned free_chunk_count;
 };
 
+/* A draw of the open pass that a later one may hide (mn_pass_hide) */
+struct mn_drawn {
+	uint16_t at[4];                 /* no pixel of it is outside: x0, y0, and x1, y1 past the last */
+	uint8_t targets;                /* the colour attachments it writes */
+	uint64_t *run;                  /* its RUN_IDVS */
+};
+
 struct mn_cb_pass_state {
-	uint32_t reach[4];              /* what its draws' scissors allow: x0, y0, and x1, y1 past the last (mn_pass_bounds) */
+	uint32_t reach[4];              /* where its draws can be: x0, y0, and x1, y1 past the last (mn_pass_bounds) */
+	struct mn_drawn drawn[96];
+	unsigned ndrawn;
 	uint64_t time_gpu;              /* (diagnostic: this pass's struct mn_pass_time) */
 	bool active;
 	bool ended;     /* the encoder has ended: what it does not store may be dropped (hakios_metal_cb_end_pass) */
@@ -659,6 +670,7 @@ struct mn_cb {
 	uint64_t done_ns;
 	unsigned stat_passes;
 	unsigned stat_draws;
+	unsigned stat_hidden;
 	unsigned stat_dispatches;
 	unsigned stat_copies;
 	unsigned stat_clears;

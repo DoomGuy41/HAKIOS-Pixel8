@@ -2336,8 +2336,8 @@ mn_stats_maybe_report(struct mn_device *dev)
 	if (!f) return;
 	fprintf(f, "HakiosMetal-native (%s)\n", dev->proc_name);
 	fprintf(f, "2s: cbs=%" PRIu64 " passes=%" PRIu64 " draws=%" PRIu64
-	           " encode=%.2f ms (%.1f us/draw) gpu=%.2f ms\n",
-	        cbs, passes, draws,
+	           " (hidden: %" PRIu64 ") encode=%.2f ms (%.1f us/draw) gpu=%.2f ms\n",
+	        cbs, passes, draws, atomic_exchange(&dev->stat_hidden, 0),
 	        (double)enc_ns / 1e6,
 	        draws ? (double)enc_ns / (double)draws / 1e3 : 0.0,
 	        (double)gpu_ns / 1e6);

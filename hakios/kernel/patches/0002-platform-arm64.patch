@@ -1473,7 +1473,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (!is_boot_cpu) {
  		smr_cpu_init(*processor_out);
  	}
-@@ -2465,6 +2539,23 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+@@ -2465,6 +2539,82 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
  #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
  #endif
  
@@ -1488,6 +1488,65 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +uint64_t hakios_tb_emulated;
 +extern uint64_t hakios_timebase_mul;
 +
++/* boot-arg tb_direct (1): programs scale the counter themselves in mach_absolute_time() and mach_continuous_time() */
++static TUNABLE(uint32_t, hakios_tb_direct, "tb_direct", 1);
++/*
++ * The page of the shared cache with libsyscall's mach_absolute_time() and mach_continuous_time(), as it is read in
++ * (bsd/miscfs/apfs/apfs_vnops.c), before any program has it: their reads of CNTVCT_EL0, which trap, become CNTPCT_EL0
++ * times hakios_timebase_mul / 128, the kernel's own formula. The functions are found by their whole code from iOS 26.6.2;
++ * other code is left alone and goes on trapping. Returns how many of the two were changed.
++ */
++unsigned hakios_timebase_patch(uint32_t *page, size_t bytes);
++unsigned
++hakios_timebase_patch(uint32_t *page, size_t bytes)
++{
++	/* mach_absolute_time() from its isb: the three ways to read the counter, one of which is ever taken (USER_TIMEBASE_SPEC) */
++	static const uint32_t absolute[] = {
++		0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000, 0xd65f03c0,
++		0xf9400061, 0xd53be0c0, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000, 0xd65f03c0
++	};
++	/* mach_continuous_time() from its `cmp w9, #2` */
++	static const uint32_t continuous[] = {
++		0x7100093f, 0x54000241, 0xd53be0c9, 0x14000012
++	};
++	static const uint32_t continuous_end[] = {      /* 15 words after its branch at w[2] */
++		0xd53cfac9, 0x14000003, 0xd5033fdf, 0xd53be049, 0xf9400d08, 0x8b090100, 0xd65f03c0
++	};
++	const uint32_t mul = (uint32_t)hakios_timebase_mul << 5;
++	const size_t words = bytes / 4;
++	unsigned done = 0;
++
++	if (!hakios_timebase_24 || !hakios_tb_direct || user_timebase_type() != USER_TIMEBASE_SPEC || hakios_timebase_mul > 0xffff) {
++		return 0;
++	}
++	for (size_t i = 0; i + 24 <= words; i++) {
++		uint32_t *w = page + i;
++
++		if (w[0] == absolute[0] && memcmp(w, absolute, sizeof(absolute)) == 0) {
++			w[2] = 0xd53be020;              /* mrs x0, CNTPCT_EL0 */
++			w[6] = 0x52800002 | mul;        /* mov w2, #mul */
++			w[7] = 0x9b027c00;              /* mul x0, x0, x2 */
++			w[8] = 0xd347fc00;              /* lsr x0, x0, #7 */
++			w[9] = 0x8b010000;              /* add x0, x0, x1 */
++			w[10] = 0xd65f03c0;             /* ret */
++			done++;
++		} else if (w[0] == continuous[0] && memcmp(w, continuous, sizeof(continuous)) == 0 &&
++		    memcmp(w + 17, continuous_end, sizeof(continuous_end)) == 0) {
++			w[1] = 0x5280000a | mul;        /* mov w10, #mul */
++			w[2] = 0x1400000f;              /* b w + 17 */
++			w[17] = 0xd5033fdf;             /* isb */
++			w[18] = 0xd53be029;             /* mrs x9, CNTPCT_EL0 */
++			w[19] = 0x9b0a7d29;             /* mul x9, x9, x10 */
++			w[20] = 0xd347fd29;             /* lsr x9, x9, #7 */
++			w[21] = 0xf9400d08;             /* ldr x8, [x8, #24] */
++			w[22] = 0x8b090100;             /* add x0, x8, x9 */
++			w[23] = 0xd65f03c0;             /* ret */
++			done++;
++		}
++	}
++	return done;
++}
++
 +static inline uint64_t
 +hakios_timebase(uint64_t hw)
 +{
@@ -1497,7 +1556,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  /*
   * Assumes fiq, irq disabled.
   */
-@@ -2476,6 +2567,13 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2476,6 +2626,13 @@ ml_set_decrementer(uint32_t dec_value)
  	assert(ml_get_interrupts_enabled() == FALSE);
  	cdp->cpu_decrementer = dec_value;
  
@@ -1511,7 +1570,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (cdp->cpu_set_decrementer_func) {
  		cdp->cpu_set_decrementer_func(dec_value);
  	} else {
-@@ -2490,7 +2588,7 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2490,7 +2647,7 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -1520,7 +1579,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  /**
-@@ -2502,7 +2600,7 @@ static inline uint64_t
+@@ -2502,7 +2659,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -1529,7 +1588,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2619,6 +2717,11 @@ ml_get_decrementer(void)
+@@ -2619,6 +2776,11 @@ ml_get_decrementer(void)
  		assert(wide_val == (uint64_t)dec);
  	}
  
@@ -1541,7 +1600,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return dec;
  }
  
-@@ -2677,6 +2780,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2677,6 +2839,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
  
  	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
  
@@ -1554,16 +1613,24 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
  	cntkctl |= CNTKCTL_EL1_EVNTEN;
  	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
-@@ -2685,7 +2794,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2685,8 +2853,15 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
 -	if (user_timebase_type() != USER_TIMEBASE_NONE) {
 +	if (user_timebase_type() != USER_TIMEBASE_NONE && !hakios_timebase_24) {
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
++	} else if (hakios_timebase_24 && hakios_tb_direct) {
++		/*
++		 * hakios: with the clock at 24 MHz a program's mrs CNTVCT_EL0 traps (locore.s) and costs 109 ns; iOS' malloc reads the
++		 * time at every small allocation. The physical counter, the same count here (CNTVOFF_EL2 is 0), is left open, and
++		 * libsyscall's two functions read that one and scale it themselves (hakios_timebase_patch(), below).
++		 */
++		cntkctl |= CNTKCTL_EL1_PL0PCTEN;
  	}
  
-@@ -2708,11 +2817,19 @@ _enable_virtual_timer(void)
+ 	__builtin_arm_wsr64(KERNEL_CNTKCTL_EL1, cntkctl);
+@@ -2708,11 +2883,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1583,7 +1650,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -2762,6 +2879,9 @@ wfe_timeout_configure(void)
+@@ -2762,6 +2945,9 @@ wfe_timeout_configure(void)
  		events_per_sec = USEC_PER_SEC;
  	}
  	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
@@ -1593,7 +1660,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ticks_per_event = ticks_per_sec / events_per_sec;
  
  	/* Bit index of next power of two greater than ticks_per_event */
-@@ -3394,6 +3514,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3580,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);

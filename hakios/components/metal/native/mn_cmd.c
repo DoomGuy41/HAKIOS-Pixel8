@@ -4,6 +4,7 @@
  * compute dispatch, blit/copy/fill, and kbase queue submission + completion.
  */
 #include "mn_internal.h"
+#include <arm_neon.h>
 #include <sys/ioctl.h>
 #include "drm-uapi/mali_kbase_ioctl.h"
 
@@ -84,6 +85,21 @@ mn_cb_ensure_cs(struct mn_cb *cb)
 	cs_builder_init(&cb->cs, &conf, root);
 	cb->cs_root_gpu = root.gpu;
 	cb->cs_started = true;
+}
+
+/*
+ * What the GPU has written, seen by the GPU's next work: only the texture units' own read-only caches are behind (Mesa's panvk,
+ * add_memory_dependency). The L2 is one for the whole GPU and the shaders' load/store caches are kept coherent with it: those two
+ * are for the CPU and the panel, and a command buffer ends with them (mn_ring_put). Cleaned and emptied after each pass, as before
+ * 2026-12-24, every picture a pass had drawn went out to memory and was read back from there by the next.
+ */
+static void
+mn_cs_see_writes(struct cs_builder *b)
+{
+	cs_move32_to(b, cs_reg32(b, 90), 0);
+	cs_flush_caches(b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE, MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, cs_reg32(b, 90),
+	                cs_defer(0, MN_SB_LS));
+	cs_wait_slot(b, MN_SB_LS);
 }
 
 /* ---------- Reference & cache tracking on CB ---------- */
@@ -1209,12 +1225,7 @@ mn_pass_end(struct mn_cb *cb)
 	mn_pass_stamp(cb, 2);
 
 	/* Flush/invalidate texture & L2 caches so subsequent passes in this CB see the stored RT */
-	cs_move32_to(b, cs_reg32(b, 90), 0);
-	cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-	                MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-	                MALI_CS_OTHER_FLUSH_MODE_INVALIDATE,
-	                cs_reg32(b, 90), cs_defer(0, MN_SB_LS));
-	cs_wait_slot(b, MN_SB_LS);
+	mn_cs_see_writes(b);
 	mn_pass_stamp(cb, 3);
 
 	if (ps->draw_count > 0 && ps->tiler_gpu) {
@@ -1464,6 +1475,197 @@ mn_draw_list(struct mn_cb *cb, struct mn_program *prog, const struct hakios_meta
 	fprintf(f, "%s\n", b);
 }
 
+/*
+ * Where a draw lands, worked out on the CPU, for the vertex functions of CoreAnimation that do no more than multiply a position by the
+ * matrix in buffer 2 (read in their code, iOS 26.6.2): attribute 0, or for path_blit the corners of a box of buffer 1 per instance.
+ * CoreAnimation counts on Apple's GPUs for two things a Mali does not do: dropping what an opaque layer hides (the Home Screen starts
+ * with five full-screen opaque quads, one on the other: 40% of a frame's pixels), and touching only the tiles that are drawn to,
+ * whatever the scissor says (it leaves it at the whole screen).
+ */
+enum { MN_POS_UNKNOWN = -1, MN_POS_ATTRIBUTE = 1, MN_POS_BOX = 2 };
+
+static int
+mn_plain_position(struct mn_program *prog)
+{
+	static const char *const names[] = {
+		"VfxXh", "VfxLlnXh", "VfxU10Xh", "VfxU11Xh", "std_vert1_lph", "variable_blur_vert_lph", "downsample_blur_vert_lph"
+	};
+
+	if (!prog->plain_position) {
+		int8_t plain = strcmp(prog->vs->name, "path_blit_vert_lph") == 0 ? MN_POS_BOX : MN_POS_UNKNOWN;
+
+		for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
+			if (strcmp(prog->vs->name, names[i]) == 0)
+				plain = MN_POS_ATTRIBUTE;
+		}
+		prog->plain_position = plain;
+	}
+	return prog->plain_position;
+}
+
+struct mn_extent {
+	float at[4];            /* x0, y0, x1, y1 in the target's pixels */
+	bool rect;              /* it is exactly that rectangle, every pixel of it once */
+};
+
+/* (MANY: memory the CPU reads through its caches only, there is a lot to look at) */
+static const uint8_t *
+mn_cpu_bytes(const struct mn_buffer *b, uint64_t off, uint64_t bytes, bool many)
+{
+	const uint8_t *p;
+
+	if (!b || off > b->length || b->length - off < bytes || atomic_load(&((struct mn_buffer *)b)->gpu_wrote))
+		return NULL;
+	if (many && !b->client && !(b->bo && b->bo->cached))
+		return NULL;
+	p = b->client ? b->client : b->bo ? b->bo->cpu : NULL;
+	return p ? p + off : NULL;
+}
+
+/* Two triangles, each with three corners of the box and each without another, opposite one */
+static bool
+mn_two_triangles(const uint8_t *vtx, unsigned stride, const uint32_t v[6], const float lo[4], const float hi[4])
+{
+	unsigned have[2] = { 0, 0 };
+
+	for (unsigned i = 0; i < 6; i++) {
+		const float *p = (const float *)(vtx + (uint64_t)v[i] * stride);
+		const bool l = p[0] == lo[0], r = p[0] == hi[0], t = p[1] == lo[1], b = p[1] == hi[1];
+
+		if (l == r || t == b)
+			return false;
+		have[i / 3] |= 1u << (r | b << 1);
+	}
+	const unsigned out0 = 0xf & ~have[0], out1 = 0xf & ~have[1];
+	return util_bitcount(out0) == 1 && util_bitcount(out1) == 1 && (out0 | out1) == ((out0 & 0x9) ? 0x9u : 0x6u);
+}
+
+/* False: it cannot be told, the draw may be anywhere in its scissor. */
+static bool
+mn_draw_extent(struct mn_program *prog, const float vp[4], unsigned primitive, bool indexed, unsigned count, unsigned index_type,
+               const struct mn_buffer *index_buf, uint64_t index_off, unsigned vtx_start, int base_vtx, unsigned instances,
+               unsigned base_instance, hakios_metal_buffer *const *vs_bufs, const uint64_t *vs_offs, unsigned vs_nbuf,
+               struct mn_extent *e)
+{
+	enum { FLOAT2 = 29, FLOAT4 = 31, LINES = 1, TRIANGLES = 3, STRIP = 4 };
+	const float *m;
+	float lo[4] = { INFINITY, INFINITY, 0.0f, 1.0f }, hi[4] = { -INFINITY, -INFINITY, 0.0f, 1.0f }, c[2][4];
+	bool rect = false;
+
+	if (primitive < LINES || primitive > STRIP || count < 2 || count > 4096 || vs_nbuf < 3 || prog->plain_position < 0)
+		return false;
+	const int kind = mn_plain_position(prog);
+	if (kind < 0)
+		return false;
+	m = (const float *)mn_cpu_bytes((const struct mn_buffer *)vs_bufs[2], vs_offs[2], 64, false);
+	if (!m || m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f || m[15] != 1.0f)
+		return false;
+	if (kind == MN_POS_BOX) {
+		if (instances > 64 || base_instance > 0xffff - 64 || indexed || vtx_start || count < 4)
+			return false;
+		const uint8_t *box = mn_cpu_bytes((const struct mn_buffer *)vs_bufs[1], vs_offs[1] + base_instance * 24u, instances * 24u, false);
+
+		if (!box)
+			return false;
+		for (unsigned i = 0; i < instances; i++, box += 24) {
+			const float *p = (const float *)box;
+
+			for (unsigned k = 0; k < 2; k++) {
+				lo[k] = MIN3(lo[k], p[k], p[k + 2]);
+				hi[k] = MAX3(hi[k], p[k], p[k + 2]);
+			}
+		}
+		rect = primitive == STRIP && count == 4 && instances == 1;
+	} else {
+		const struct mn_vattr *a = &prog->vattr[0];
+
+		if (instances != 1 || !a->set || (a->format != FLOAT4 && a->format != FLOAT2) || a->buffer_index >= MIN2(vs_nbuf, MN_MAX_VBUF) ||
+		    !prog->vlayout[a->buffer_index].set || prog->vlayout[a->buffer_index].step_function != 1)
+			return false;
+		const unsigned stride = prog->vlayout[a->buffer_index].stride, bytes = a->format == FLOAT4 ? 16 : 8;
+		uint32_t first = vtx_start, last = vtx_start + count - 1, six[6] = { 0, 1, 2, 3, 4, 5 };
+
+		if (indexed) {
+			const uint8_t *idx = mn_cpu_bytes(index_buf, index_off, (uint64_t)count * (index_type == 1 ? 4 : 2), count > 96);
+			uint32_t least = UINT32_MAX, most = 0;
+
+			if (!idx || base_vtx < 0)
+				return false;
+			for (unsigned i = 0; i < count; i++) {
+				const uint32_t v = index_type == 1 ? ((const uint32_t *)idx)[i] : ((const uint16_t *)idx)[i];
+
+				least = MIN2(least, v);
+				most = MAX2(most, v);
+				if (i < 6)
+					six[i] = v;
+			}
+			if (most - least > 2 * count)
+				return false;
+			for (unsigned i = 0; i < 6; i++)
+				six[i] -= least;
+			first = (uint32_t)base_vtx + least;
+			last = (uint32_t)base_vtx + most;
+		}
+		const uint8_t *vtx = mn_cpu_bytes((const struct mn_buffer *)vs_bufs[a->buffer_index],
+		    vs_offs[a->buffer_index] + a->offset + (uint64_t)first * stride, (uint64_t)(last - first) * stride + bytes, last - first > 96);
+		if (!vtx || !stride)
+			return false;
+		const float32x2_t zw = { 0.0f, 1.0f };
+		float32x4_t least = vdupq_n_f32(INFINITY), most = vdupq_n_f32(-INFINITY);
+		for (uint32_t i = 0; i <= last - first; i++) {
+			const float *p = (const float *)(vtx + (uint64_t)i * stride);
+			const float32x4_t v = bytes == 16 ? vld1q_f32(p) : vcombine_f32(vld1_f32(p), zw);
+
+			least = vminq_f32(least, v);
+			most = vmaxq_f32(most, v);
+		}
+		vst1q_f32(lo, least);
+		vst1q_f32(hi, most);
+		if (lo[3] != 1.0f || hi[3] != 1.0f)
+			return false;
+		rect = primitive == TRIANGLES && count == 6 && lo[2] == 0.0f && hi[2] == 0.0f && mn_two_triangles(vtx, stride, six, lo, hi);
+	}
+	for (unsigned k = 0; k < 4; k++) {
+		c[0][k] = c[1][k] = m[12 + k];
+		for (unsigned n = 0; n < 3; n++) {
+			c[0][k] += MIN2(m[4 * n + k] * lo[n], m[4 * n + k] * hi[n]);
+			c[1][k] += MAX2(m[4 * n + k] * lo[n], m[4 * n + k] * hi[n]);
+		}
+	}
+	e->at[0] = vp[0] + (c[0][0] + 1.0f) * 0.5f * vp[2];
+	e->at[1] = vp[1] + (1.0f - c[1][1]) * 0.5f * vp[3];
+	e->at[2] = vp[0] + (c[1][0] + 1.0f) * 0.5f * vp[2];
+	e->at[3] = vp[1] + (1.0f - c[0][1]) * 0.5f * vp[3];
+	for (unsigned k = 0; k < 4; k++) {
+		if (!(fabsf(e->at[k]) < 1e6f))
+			return false;
+		if (primitive < TRIANGLES)      /* (a line's own width) */
+			e->at[k] += k < 2 ? -1.0f : 1.0f;
+	}
+	e->rect = rect && m[1] == 0.0f && m[4] == 0.0f && c[0][2] >= 0.0f && c[1][2] <= 1.0f && e->at[0] <= e->at[2] && e->at[1] <= e->at[3];
+	return true;
+}
+
+/* An opaque draw to `targets` covers all of `r`: what the pass drew to them before, wholly in there, is never seen: its RUN_IDVS becomes a NOP. */
+static unsigned
+mn_pass_hide(struct mn_cb_pass_state *ps, const uint16_t r[4], uint8_t targets)
+{
+	unsigned kept = 0, hidden = 0;
+
+	for (unsigned i = 0; i < ps->ndrawn; i++) {
+		const struct mn_drawn *d = &ps->drawn[i];
+
+		if (!(d->targets & ~targets) && d->at[0] >= r[0] && d->at[1] >= r[1] && d->at[2] <= r[2] && d->at[3] <= r[3]) {
+			*d->run = 0;
+			hidden++;
+		} else {
+			ps->drawn[kept++] = *d;
+		}
+	}
+	ps->ndrawn = kept;
+	return hidden;
+}
+
 /* ---------- Direct CSF Draw emission ---------- */
 static int
 mn_cb_draw_common(hakios_metal_cb *hcb, hakios_metal_program *hprog,
@@ -1495,6 +1697,35 @@ mn_cb_draw_common(hakios_metal_cb *hcb, hakios_metal_program *hprog,
 
 	struct mn_cb_pass_state *ps = &cb->pass;
 	struct cs_builder *b = &cb->cs;
+
+	/* Where it lands */
+	unsigned sx0 = sc_in ? sc_in->x : 0;
+	unsigned sy0 = sc_in ? sc_in->y : 0;
+	unsigned sx1 = sc_in ? MIN2(sc_in->x + sc_in->width, ps->width) : ps->width;
+	unsigned sy1 = sc_in ? MIN2(sc_in->y + sc_in->height, ps->height) : ps->height;
+	const bool effects = prog->no_raster || prog->vs->pan_info.writes_global || prog->fs->pan_info.writes_global ||
+	    (rp->visibility && rp->visibility_mode);
+	uint32_t land[4] = { sx0, sy0, sx1, sy1 };
+	bool covers = false;            /* every pixel of land */
+	if (!effects && !cb->indirect_buf && sx0 < sx1 && sy0 < sy1) {
+		const float view[4] = { vp ? (float)vp->x : 0.0f, vp ? (float)vp->y : 0.0f, vp ? (float)vp->width : (float)ps->width,
+			vp ? (float)vp->height : (float)ps->height };
+		struct mn_extent e;
+
+		if (mn_draw_extent(prog, view, primitive, indexed, count, index_type, (const struct mn_buffer *)index_buf, index_off,
+		    vtx_start, base_vtx, instance_count, base_instance, vs_bufs, vs_offs, vs_nbuf, &e)) {
+			land[0] = (uint32_t)MAX2(floorf(e.at[0] - 0.01f), (float)sx0);
+			land[1] = (uint32_t)MAX2(floorf(e.at[1] - 0.01f), (float)sy0);
+			land[2] = (uint32_t)MAX2(MIN2(ceilf(e.at[2] + 0.01f), (float)sx1), 0.0f);
+			land[3] = (uint32_t)MAX2(MIN2(ceilf(e.at[3] + 0.01f), (float)sy1), 0.0f);
+			if (land[0] >= land[2] || land[1] >= land[3]) {
+				mn_encode_end(cb, t0);
+				return 0;
+			}
+			covers = e.rect && rp->cull_mode == 0 && e.at[0] <= (float)land[0] + 0.02f && e.at[1] <= (float)land[1] + 0.02f &&
+			    e.at[2] >= (float)land[2] - 0.02f && e.at[3] >= (float)land[3] - 0.02f;
+		}
+	}
 
 	if (ps->draw_count == 0) {
 		mn_pass_stamp(cb, 0);
@@ -1580,13 +1811,11 @@ mn_cb_draw_common(hakios_metal_cb *hcb, hakios_metal_program *hprog,
 	}
 
 	/* Scissor (dirty-tracked) */
-	unsigned sx0 = sc_in ? sc_in->x : 0;
-	unsigned sy0 = sc_in ? sc_in->y : 0;
-	unsigned sx1 = sc_in ? MIN2(sc_in->x + sc_in->width, ps->width) : ps->width;
-	unsigned sy1 = sc_in ? MIN2(sc_in->y + sc_in->height, ps->height) : ps->height;
 	if (prog->no_raster) {
 		sx0 = sy0 = 0;          /* (nothing is drawn, but the vertex function has to run) */
 		sx1 = sy1 = 1;
+		land[0] = land[1] = 0;
+		land[2] = land[3] = 1;
 	}
 	if (sx1 == 0 || sy1 == 0 || sx0 >= sx1 || sy0 >= sy1) {
 		mn_encode_end(cb, t0);
@@ -1596,10 +1825,10 @@ mn_cb_draw_common(hakios_metal_cb *hcb, hakios_metal_program *hprog,
 		ps->reach[0] = ps->reach[1] = UINT32_MAX;
 		ps->reach[2] = ps->reach[3] = 0;
 	}
-	ps->reach[0] = MIN2(ps->reach[0], (uint32_t)sx0);
-	ps->reach[1] = MIN2(ps->reach[1], (uint32_t)sy0);
-	ps->reach[2] = MAX2(ps->reach[2], (uint32_t)sx1);
-	ps->reach[3] = MAX2(ps->reach[3], (uint32_t)sy1);
+	ps->reach[0] = MIN2(ps->reach[0], land[0]);
+	ps->reach[1] = MIN2(ps->reach[1], land[1]);
+	ps->reach[2] = MAX2(ps->reach[2], land[2]);
+	ps->reach[3] = MAX2(ps->reach[3], land[3]);
 	struct mali_scissor_packed scissor;
 	pan_pack(&scissor, SCISSOR, cfg) {
 		cfg.scissor_minimum_x = sx0;
@@ -1811,6 +2040,28 @@ mn_cb_draw_common(hakios_metal_cb *hcb, hakios_metal_program *hprog,
 	            cs_shader_res_sel(0, 0, 1, 0),
 	            cs_shader_res_sel(2, 2, 2, 0), cs_undef());
 
+	const uint16_t at[4] = { (uint16_t)land[0], (uint16_t)land[1], (uint16_t)land[2], (uint16_t)land[3] };
+	const uint8_t written = (uint8_t)((prog->fs->outputs_mask >> FRAG_RESULT_DATA0) & ((1u << ps->fb.rt_count) - 1u));
+	bool opaque = covers && written && !a2c && !prog->fs->pan_info.fs.can_discard && !prog->fs->pan_info.fs.writes_coverage &&
+	    !prog->fs->pan_info.fs.outputs_read && !prog->fs->has_fbfetch && !ps->fb.zs.view.zs && !ps->fb.zs.view.s;
+	for (unsigned i = 0; opaque && i < ps->fb.rt_count; i++) {
+		if (written & (1u << i))
+			opaque = !prog->blend[i].enabled && (prog->blend[i].write_mask & 0xf) == 0xf;
+	}
+	if (opaque)
+		cb->stat_hidden += mn_pass_hide(ps, at, written);
+	if (!effects && !cs_cur_block(b) && cs_is_valid(b) && b->cur_chunk.pos && ps->ndrawn < ARRAY_SIZE(ps->drawn)) {
+		uint64_t *run = b->cur_chunk.buffer.cpu + b->cur_chunk.pos - 1;
+
+		if (*run >> 56 == MALI_CS_OPCODE_RUN_IDVS) {
+			struct mn_drawn *d = &ps->drawn[ps->ndrawn++];
+
+			memcpy(d->at, at, sizeof(d->at));
+			d->targets = written ? written : 0xff;
+			d->run = run;
+		}
+	}
+
 	if (ps->time_gpu)
 		mn_draw_list(cb, prog, sc_in, fs_texs, fs_ntex, count, instance_count);
 	ps->draw_count++;
@@ -1969,10 +2220,7 @@ mn_cb_move_memory(struct mn_cb *cb, uint64_t sa, uint64_t from_pitch, uint64_t d
 	cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Z), 1);
 	cs_run_compute(b, 16, MALI_TASK_AXIS_X, cs_shader_res_sel(0, 0, 0, 0));
 	cs_wait_slot(b, MN_SB_COMPUTE);
-	cs_move32_to(b, cs_reg32(b, 90), 0);
-	cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-	                MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, cs_reg32(b, 90), cs_defer(0, MN_SB_LS));
-	cs_wait_slot(b, MN_SB_LS);
+	mn_cs_see_writes(b);
 	cb->stat_copies++;
 	mn_encode_end(cb, t0);
 	return 0;
@@ -2615,12 +2863,7 @@ mn_dispatch_part(hakios_metal_cb *hcb, hakios_metal_kernel *hk, const struct mn_
 
 	cs_run_compute(b, 16, MALI_TASK_AXIS_X, cs_shader_res_sel(0, 0, 0, 0));
 	cs_wait_slot(b, MN_SB_COMPUTE);
-	cs_move32_to(b, cs_reg32(b, 90), 0);
-	cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-	                MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-	                MALI_CS_OTHER_FLUSH_MODE_INVALIDATE,
-	                cs_reg32(b, 90), cs_defer(0, MN_SB_LS));
-	cs_wait_slot(b, MN_SB_LS);
+	mn_cs_see_writes(b);
 
 	cb->stat_dispatches++;
 	mn_encode_end(cb, t0);
@@ -2733,12 +2976,7 @@ int hakios_metal_cb_dispatch_indirect(hakios_metal_cb *hcb, hakios_metal_kernel 
 		cs_wait_slot(b, MN_SB_LS);
 		cs_run_compute(b, 16, MALI_TASK_AXIS_X, cs_shader_res_sel(0, 0, 0, 0));
 		cs_wait_slot(b, MN_SB_COMPUTE);
-		cs_move32_to(b, cs_reg32(b, 90), 0);
-		cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-		                MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
-		                MALI_CS_OTHER_FLUSH_MODE_INVALIDATE,
-		                cs_reg32(b, 90), cs_defer(0, MN_SB_LS));
-		cs_wait_slot(b, MN_SB_LS);
+		mn_cs_see_writes(b);
 		cb->stat_dispatches++;
 		mn_encode_end(cb, t0);
 		return 0;
@@ -3034,6 +3272,7 @@ mn_queue_wait_thread(void *arg)
 
 		atomic_fetch_add(&q->dev->stat_cbs, 1);
 		atomic_fetch_add(&q->dev->stat_draws, cb->stat_draws);
+		atomic_fetch_add(&q->dev->stat_hidden, cb->stat_hidden);
 		atomic_fetch_add(&q->dev->stat_passes, cb->stat_passes);
 		atomic_fetch_add(&q->dev->stat_encode_ns, cb->encode_ns);
 		if (cb->done_ns > cb->commit_ns)
@@ -3512,6 +3751,7 @@ hakios_metal_cb_append(hakios_metal_cb *hcb, hakios_metal_cb *hother)
 	cs_call(b, cs_reg64(b, 92), cs_reg32(b, 94));
 	cb->stat_passes += other->stat_passes;
 	cb->stat_draws += other->stat_draws;
+	cb->stat_hidden += other->stat_hidden;
 	cb->stat_dispatches += other->stat_dispatches;
 	cb->stat_copies += other->stat_copies;
 	cb->stat_clears += other->stat_clears;

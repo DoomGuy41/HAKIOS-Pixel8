@@ -727,6 +727,7 @@ apfs_vnop_read(struct vnop_read_args *ap)
  * compressed file has no block mapping at all, and a plain one is read out of the extents
  * just as cheaply here.
  */
+extern unsigned hakios_timebase_patch(uint32_t *page, size_t bytes);
 static int
 apfs_vnop_pagein(struct vnop_pagein_args *ap)
 {
@@ -814,6 +815,29 @@ apfs_vnop_pagein(struct vnop_pagein_args *ap)
 			bzero((uint8_t *)address + upl_offset + (at - offset),
 			    (size_t)(end - at));
 			break;
+		}
+	}
+
+	/*
+	 * iOS' own mach_absolute_time(), made to read a counter that does not trap (osfmk/arm64/machine_routines.c). Its page is
+	 * looked for in what is read of the read-only system, until it is found; from then on only that page is looked at.
+	 */
+	if (!error && vnode_vfsisrdonly(vp)) {
+		static uint64_t clock_inode, clock_offset;
+		const uint64_t known = os_atomic_load(&clock_inode, acquire);
+
+		if (known == 0 || (known == ino.obj_id && (uint64_t)offset <= clock_offset && clock_offset < (uint64_t)end)) {
+			for (off_t o = 0; o < (off_t)ap->a_size; o += PAGE_SIZE) {
+				if (hakios_timebase_patch((uint32_t *)(address + upl_offset + (vm_offset_t)o), PAGE_SIZE) == 0) {
+					continue;
+				}
+				if (known == 0) {
+					clock_offset = (uint64_t)(offset + o);
+					os_atomic_store(&clock_inode, ino.obj_id, release);
+					printf("apfs: mach_absolute_time() at %llu of inode %llu reads the counter itself\n",
+					    (unsigned long long)(offset + o), (unsigned long long)ino.obj_id);
+				}
+			}
 		}
 	}
 

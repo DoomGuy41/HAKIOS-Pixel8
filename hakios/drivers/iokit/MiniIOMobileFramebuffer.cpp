@@ -286,7 +286,7 @@ extern "C" uint64_t hakios_touch_at;            /* bsd/dev/board/input.c */
 static int
 sysctl_frames SYSCTL_HANDLER_ARGS
 {
-	const size_t size = FRAME_LOG * 48;
+	const size_t size = FRAME_LOG * 56;
 	char * text = (char *) IOMallocZeroData(size);
 	size_t used = 0;
 	uint64_t before = 0;
@@ -315,15 +315,18 @@ sysctl_frames SYSCTL_HANDLER_ARGS
 
 /*
  * kern.hakios.shown: the last FRAME_LOG frames as the panel took them, a line each: when (ms), refreshes since the one before (1: none
- * missed), us from the frame given to the display to its refresh, the swap's number.
+ * missed), us from the frame given to the display to its refresh, the swap's number, us from the time CoreAnimation wanted it shown at
+ * to that refresh (0: it gave none).
  */
-static struct { uint64_t at; uint32_t refreshes; uint32_t waited; uint32_t swap; } gShownLog[FRAME_LOG];
+static struct { uint64_t at; uint32_t refreshes; uint32_t waited; uint32_t swap; int32_t late; } gShownLog[FRAME_LOG];
 static unsigned gShownLogNext;
+#define WANTED_LOG 64
+static struct { uint32_t swap; uint64_t at; } gWanted[WANTED_LOG];      /* by the swap's number: the time asked for (continuous) */
 
 static int
 sysctl_shown SYSCTL_HANDLER_ARGS
 {
-	const size_t size = FRAME_LOG * 48;
+	const size_t size = FRAME_LOG * 56;
 	char * text = (char *) IOMallocZeroData(size);
 	size_t used = 0;
 	int error;
@@ -339,8 +342,8 @@ sysctl_shown SYSCTL_HANDLER_ARGS
 			continue;
 		}
 		absolutetime_to_nanoseconds(gShownLog[n].at, &at);
-		used += (size_t) scnprintf(text + used, size - used, "%llu %u %u %u\n", at / NSEC_PER_MSEC, gShownLog[n].refreshes,
-		    gShownLog[n].waited, gShownLog[n].swap);
+		used += (size_t) scnprintf(text + used, size - used, "%llu %u %u %u %d\n", at / NSEC_PER_MSEC, gShownLog[n].refreshes,
+		    gShownLog[n].waited, gShownLog[n].swap, gShownLog[n].late);
 	}
 	error = SYSCTL_OUT(req, text, used + 1);
 	IOFreeData(text, size);
@@ -1001,6 +1004,8 @@ IOMobileFramebuffer::presentAt(const uint8_t * swap, uint64_t at)
 {
 	uint64_t soon;
 
+	gWanted[swapWord(swap, SWAP_ID) % WANTED_LOG].at = at;
+	gWanted[swapWord(swap, SWAP_ID) % WANTED_LOG].swap = swapWord(swap, SWAP_ID);
 	if (gBook == NULL) {
 		present(swap);
 		return kIOReturnSuccess;
@@ -3571,6 +3576,12 @@ hakios_fb_swap_shown(uint32_t swap, uint64_t at, uint64_t refresh, uint64_t aske
 	gShownLog[n].refreshes = (uint32_t) (refresh - before);
 	gShownLog[n].waited = (uint32_t) micros(now - MIN(asked, now));
 	gShownLog[n].swap = swap;
+	gShownLog[n].late = 0;
+	if (gWanted[swap % WANTED_LOG].swap == swap && gWanted[swap % WANTED_LOG].at != 0) {
+		const uint64_t was = at + mach_continuous_time() - now, wanted = gWanted[swap % WANTED_LOG].at;
+
+		gShownLog[n].late = was >= wanted ? (int32_t) MIN(micros(was - wanted), 1000000) : -(int32_t) MIN(micros(wanted - was), 1000000);
+	}
 	gShownLogNext = (gShownLogNext + 1) % FRAME_LOG;
 	before = refresh;
 	gBookGlass = swap;
@@ -4045,6 +4056,11 @@ publishDisplayNode(void)
 			props->setObject("always-on-time", data);
 			OSSafeReleaseNULL(data);
 		}
+		/*
+		 * Not "supports-apt" (ProMotion, MobileGestalt's answer to QuartzCore's CADeviceSupportsAPT()): with it CoreAnimation
+		 * keeps ordinary animations to 60-80 Hz and times frames on a 240 Hz grid, which this panel (120 Hz, fixed) cannot show
+		 * evenly. Tried 2026-12-24: 58 % of the refreshes of opening Spotlight had a new picture, against 86 % without.
+		 */
 		if (node->init(props)) {
 			node->setName("disp0");
 			node->attachToParent(armio, gIODTPlane);
