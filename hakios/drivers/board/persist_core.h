@@ -220,7 +220,7 @@ static int
 f2_open(struct pc *c)
 {
 	const uint8_t *s = c->work + 1024, *p = c->node;
-	const uint32_t cp = pc32(s + 76), payload = pc32(s + 1668);
+	const uint32_t cp = pc32(s + 76), payload = pc32(s + 1664);
 
 	if (pc32(s + 16) != 12 || pc32(s + 20) != 9) {
 		return -2;

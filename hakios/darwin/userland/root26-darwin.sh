@@ -64,6 +64,9 @@ pac_strip "$OBJ/apfsrw_test"
 # XTRA, Qualcomm's predicted orbits, fetched for the modem's GNSS receiver and given to the kernel (darwin/userland/xtra_fetch.m)
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/xtra_fetch" "$RN/userland/xtra_fetch.m"
 pac_strip "$OBJ/xtra_fetch"
+# Sileo, fetched and installed by the phone itself at its first network connection (components/tweaks/sileo_setup.m)
+$DYN -fobjc-arc -framework Foundation -larchive -o "$OBJ/sileo_setup" "$RN/../components/tweaks/"{sileo_setup.m,zstd_decompress.c}
+pac_strip "$OBJ/sileo_setup"
 # the Pixel 8's satellite receiver: Broadcom's Android software on Darwin (components/location/broadcom; its files: tools/gnssfw.sh)
 GB="$RN/../components/location/broadcom"
 $DYN -Wall -Wno-unused-parameter -lz -o "$OBJ/hgnss" "$GB/hgnss.c" "$GB/elf.c" "$GB/bionic.c"
@@ -134,7 +137,10 @@ cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/lastlog" "$T/bin/lastlog"
 cp "$OBJ/pt_test" "$T/bin/pt_test"
-cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
+cp "$OBJ/xtra_fetch" "$OBJ/sileo_setup" "$T/bin/"
+cp "$RN/../components/tweaks/jb.list" "$T/etc/jb.list"; cp "$RN/../components/tweaks/prep.sh" "$T/etc/jb-prep.sh"
+# the App Store's and Weather's request signer (tools/sapd, build.sh signer), when it is built
+[ ! -f "$IOS/sapd/sapd-ios" ] || install -m 755 "$IOS/sapd/sapd-ios" "$T/bin/sapd"
 cp "$OBJ/hgnss" "$T/bin/hgnss"
 "$LDID" -S "$T/bin/hgnss"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
@@ -482,7 +488,7 @@ echo "/hakios/lib/libhakios-fairplay.dylib fairplayd.H2" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-video.dylib videocodecd mediaplaybackd cameracaptured" >> $T/etc/inject.conf
 # Safari's media process: no AV1 for streaming sites (src: components/video/inject_webkit_av1.m)
 echo "/hakios/lib/libhakios-webav1.dylib com.apple.WebKit.GPU" >> $T/etc/inject.conf
-# The App Store's request signature (SAP, "Mescal") from sapd on the phone (tools/sapd, started by rc.jobs from /private/var/hakios;
+# The App Store's request signature (SAP, "Mescal") from sapd on the phone (tools/sapd, started by rc.jobs;
 # without it these programs sign on the device as before, which fails here), in every daemon that links AppleMediaServices and
 # in the applications that sign. Not locationd: the library's constructor deadlocks its start. The library does nothing where
 # Apple's signing classes are not there. libhakios-store: account types and icons, by the switches in /var/hakios-store.conf.
@@ -559,9 +565,9 @@ chmod +x "$T/bin/zusb_sh" "$T/bin/ptp_responder" "$T/bin/tweakset"
 # What our first process runs at each boot (init.c run_command: no shell, a line is words, ">> FILE" and a last "&").
 #   tweakset       which programs get the tweak loader        dropbear       SSH, over USB (usbmux) and on Wi-Fi
 #   var_store      /private/var saved (without var_apfs=1)     lastlog        how the last boot ended
-#   prep.sh        the package manager's prefix, if installed  xtra_fetch     predicted orbits for a modem's receiver
+#   sileo_setup    Sileo, installed once, then its prep.sh     xtra_fetch     predicted orbits for a modem's receiver
 #   hgnss          the satellite receiver                      zusb_sh, ptp_responder   USB console, photos over USB
-#   sapd           the App Store's signer, if installed (tools/store.sh; its log goes nowhere: it slowed the phone)
+#   sapd           the App Store's and Weather's signer (tools/sapd; its log goes nowhere: it slowed the phone)
 # RC_JOBS=FILE: that file instead
 if [ -n "${RC_JOBS:-}" ]; then
 	cp "$RC_JOBS" "$T/etc/rc.jobs"
@@ -571,12 +577,12 @@ cat > "$T/etc/rc.jobs" <<'EOF'
 /hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &
 /hakios/bin/var_store watch &
 /hakios/bin/lastlog &
-/var/jb/bin/sh /var/jb/prep.sh &
+/hakios/bin/sileo_setup &
 /hakios/bin/xtra_fetch >> /var/xtra.log &
 /hakios/bin/hgnss run >> /var/hgnss.log &
 /hakios/bin/zusb_sh &
 /hakios/bin/ptp_responder &
-/private/var/hakios/sapd >> /dev/null &
+/hakios/bin/sapd >> /dev/null &
 /hakios/bin/net_test wifi
 EOF
 fi

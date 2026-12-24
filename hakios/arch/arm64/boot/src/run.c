@@ -586,13 +586,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_begin(&w, "haptics");
 	dt_identity(&w, id.haptics.props, id.haptics.count, id.haptics.data);
 	dt_end(&w);
-#ifdef IDENTITY_ACOUSTIC_ID
 	/* and which audio tunings are its own (MobileGestalt's AcousticID: /Library/Audio/Tunings/AID8010 on an iPhone 15 Pro);
-	 * without it VirtualAudio looks for the product's name there, as on older iPhones, and has no speaker chain */
-	dt_begin(&w, "audio");
-	dt_prop_u32(&w, "acoustic-id", IDENTITY_ACOUSTIC_ID);
-	dt_end(&w);
-#endif
+	 * without it VirtualAudio looks for the product's name there, as on older iPhones, and has no speaker chain: AudioQueueStart
+	 * -66680, no sound, no haptics, and Camera restarts its session over and over */
+	if (id.acoustic_id != 0) {
+		dt_begin(&w, "audio");
+		dt_prop_u32(&w, "acoustic-id", id.acoustic_id);
+		dt_end(&w);
+	}
 	/*
 	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
 	 * it Control Center has no flashlight); with cam=5 the node itself, for a camera there is (with it

@@ -14,6 +14,8 @@
  *   u32 width, height, scale          the screen (/product)
  *   u32 count[4]                      properties of the root, /product, /product/haptics, /product/camera
  *   then the properties, section after section: char name[32] (NUL-terminated), u32 length, the value padded to 4
+ *
+ * /product/audio has no section: its one property we use (acoustic-id) is a number, known here by the phone's target-type.
  */
 #define IDENTITY_BLOB_MAGIC     0x544e4449u     /* "IDNT" */
 #define IDENTITY_SECTIONS       4
@@ -29,6 +31,7 @@ struct identity_set {
 struct identity_view {
 	const char *platform;
 	uint32_t width, height, scale;
+	uint32_t acoustic_id;           /* which audio tunings are its own, 0: those named after the product */
 	struct identity_set root, product, haptics, camera;
 	int given;                      /* from the payload, not built in */
 };
@@ -62,10 +65,32 @@ identity_built_in(struct identity_view *v)
 	v->width = IDENTITY_SCREEN_WIDTH;
 	v->height = IDENTITY_SCREEN_HEIGHT;
 	v->scale = IDENTITY_SCREEN_SCALE;
+#ifdef IDENTITY_ACOUSTIC_ID
+	v->acoustic_id = IDENTITY_ACOUSTIC_ID;
+#endif
 	v->root = (struct identity_set){ identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data };
 	v->product = (struct identity_set){ identity_product, sizeof(identity_product) / sizeof(identity_product[0]), identity_product_data };
 	v->haptics = (struct identity_set){ identity_haptics, sizeof(identity_haptics) / sizeof(identity_haptics[0]), identity_haptics_data };
 	v->camera = (struct identity_set){ identity_camera, sizeof(identity_camera) / sizeof(identity_camera[0]), identity_camera_data };
+}
+
+/* /product/audio's acoustic-id of the iPhones whose device tree has one */
+static uint32_t
+identity_acoustic_id(const struct identity_set *root)
+{
+	static const struct { const char *target; uint32_t id; } known[] = { { "D83", 8010 } };
+
+	for (uint32_t i = 0; i < root->count; i++) {
+		const struct identity_prop *p = &root->props[i];
+
+		for (unsigned k = 0; k < sizeof(known) / sizeof(known[0]); k++) {
+			if (str_eq(p->name, "target-type") && p->length > 0 && root->data[p->offset + p->length - 1] == 0 &&
+			    str_eq((const char *)root->data + p->offset, known[k].target)) {
+				return known[k].id;
+			}
+		}
+	}
+	return 0;
 }
 
 /*
@@ -129,6 +154,7 @@ identity_from_blob(const uint8_t *blob, uint32_t size, struct identity_view *v)
 	read.width = width;
 	read.height = height;
 	read.scale = scale;
+	read.acoustic_id = identity_acoustic_id(&read.root);
 	read.given = 1;
 	*v = read;
 	return 1;

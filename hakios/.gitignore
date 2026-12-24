@@ -20,9 +20,6 @@ darwin/userland/obj27/
 /build/
 # the userland's own builds
 /userland/build/
-# the package manager's prefix components/tweaks/tools/mk-jb.sh fetches (Procursus, Sileo, ElleKit): somebody else's packages
-/components/tweaks/jb/
-
 # a phone's own files, taken from it or built from its firmware (arch/arm64/boot/mkboot.py, Documentation/porting.md): never published
 /firmware/*
 !/firmware/README.md

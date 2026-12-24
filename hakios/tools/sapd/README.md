@@ -27,7 +27,7 @@ sapd, on the phone                    once: certificate from s.mzstatic.com, set
 
 The library replaces `-[AMSMescalSession signData:bag:error:]`, `+[AMSMescal
 signaturePromiseFromData:type:bag:]` and `-[AMSMescalFairPlay signData:error:]`. When sapd does not
-answer, each of them falls back to the phone's own path, which fails as it did before. sapd listens on
+answer, the request goes unsigned, or by the phone's own path, which fails as it did before. sapd listens on
 the loopback address only and is not meant to be reached from another machine.
 
 ## Where it comes from
@@ -99,67 +99,23 @@ Keep it on your machine. The SDK, Apple's files and the build output do not belo
 
 ## Into the phone's images
 
-sapd and its files are too big for the RAM disk. The loader takes the kernel and the RAM disk in one
-download of at most 62 MB, and the RAM disk alone nearly fills it. So the program and its files go
-into the system image on flash, and the RAM disk holds only the job that starts sapd.
+The program goes into the small image (`/hakios/bin/sapd`, `./build.sh signer small`) and a line of `rc.jobs` starts it at boot. Apple's four files
+are in no image: with `NO_ASSETS=1` the build leaves them out, and sapd fetches them on the phone from Apple's own server the first time it has a
+network, into `/private/var/hakios/sapd-home` (about 20 seconds on Wi-Fi). With `sapd-home/Library/Caches/ipatool/sap` beside the program it uses
+that instead. Without a network it tries again, every 10 seconds at first and every 10 minutes in the end.
 
-**System image.** Pass `SAPD_DIR` to `mkimage26.py` along with the arguments you usually give it, for
-example:
-
-```sh
-SAPD_DIR="$SAPD_DIR" LAUNCHDAEMONS="$DARWIN_FW/jobs26" WORK="$DARWIN_FW/image-tree" \
-    python3 darwin/tools/mkimage26.py --prune --metal "$DARWIN_FW/system27.apfs"
-```
-
-Its output should include `mkimage26: sapd + SAP cache placed at /usr/local/sapd`. On the phone this
-gives `/usr/local/sapd` and the four files in
-`/usr/local/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/`, all read-only, which is all sapd
-needs. If `SAPD_DIR` is set but has no `sapd-ios` or `sap-cache`, the tool prints `sapd left out` and
-builds the image without it. If `SAPD_DIR` is not set, it prints nothing about sapd.
-
-**RAM disk.** With `STOREFRONT=1`, `darwin/userland/root26-darwin.sh` adds the boot job `/usr/local/sapd
->> /var/sapd.log &`. It also adds the signing library to a fixed list of processes: the App Store and
-its daemons, the media apps, Weather and WeatherKit's token service. The library hooks only the
-processes that have the AMS Mescal classes and does nothing in the others. The boot job runner is not a shell and always sets `HOME=/var/mobile`. sapd therefore sets its own `HOME` to
-`sapd-home`, next to its own file, so it can find its asset files.
-
-### App Store catalog
-
-The catalog on Darwin 27 was checked with this RAM disk, together with the board, IPSW and Metal
-settings you already use:
-
-```sh
-STOREFRONT=1 \
-STORE_PROCS="amsaccountsd AppStore accountsd jetpackassetd" \
-STORE_CONF='HAKIOS_MAKE_TYPES=1;HAKIOS_FAKE_MEDIA_TOKEN=1;HAKIOS_NO_APPSSO=1;HAKIOS_FIX_ICONS=1' \
-bash darwin/userland/root26-darwin.sh
-```
-
-| Variable for `root26-darwin.sh` | What it does |
-| --- | --- |
-| `STOREFRONT=1` | The signing library in the processes that sign, the store library (`components/apple-id/src/inject_store.c`) in `STORE_PROCS`, a stand-in for `fairplayd.H2` so that FairPlay calls fail fast instead of hanging, and sapd's boot job. |
-| `STORE_PROCS="…"` | The processes that get the store library. The default is `appstored amsaccountsd AppStore accountsd`. The Today feed also needs `jetpackassetd`, because that process fetches the packs that draw it. |
-| `STORE_CONF="K=V;…"` | The store library's switches. The script splits them at the semicolons and writes them one per line to `/var/hakios-store.conf`. |
-| `STORE_FROM_VAR=1` | The store library goes in `/var/hakios` instead of `/hakios/lib`, so you can replace it over SSH between two launches of the App Store. The code is the same either way. |
-| `SIGNIN=1` | The keychain library for Apple ID sign-in (`akd`, `accountsd`). The catalog does not need it. |
-
-The switches the catalog uses:
+The signing library (`libhakios-mescal.dylib`) is in the programs `etc/inject.conf` names. The store library (`components/apple-id/src/inject_store.c`)
+takes its switches from `/var/hakios-store.conf`, one per line, read once by each process:
 
 | Switch | Why it is needed |
 | --- | --- |
-| `HAKIOS_MAKE_TYPES=1` | accountsd builds its default content: 55 account types, the iTunes Store among them. This phone has never had them, and without them AMS has no account and no client is allowed one. |
-| `HAKIOS_FAKE_MEDIA_TOKEN=1` | Today asks for a media token before it builds any request. With no Apple ID and no Secure Enclave that request fails, and the page is never asked for. The library answers with a token it makes up, and the request goes out. |
+| `HAKIOS_MAKE_TYPES=1` | accountsd builds its default content: 55 account types, the iTunes Store among them. Without them AMS has no account and no client is allowed one. |
 | `HAKIOS_NO_APPSSO=1` | CFNetwork's AppSSO check fails here (`-1000`), and jetpackassetd then never fetches the Today packs. The library tells every request in the processes it is loaded into to skip that check. |
-| `HAKIOS_FIX_ICONS=1` | amp-api sometimes answers with a placeholder `iconArtwork` next to a real `artwork`. The library points the placeholder at the real picture, so the lists show icons. |
-| `HAKIOS_HOST=ADDRESS` | Not needed. It names a computer running debugging helpers, which are not in this repository: a log sink on port 8100, a proxy on 8101 (with `HAKIOS_PROXY_HOSTS=1`) and an SNI pipe on 8443. If it is not set, all three are off and every request goes straight out. sapd never uses it. |
-
-Each process reads `/var/hakios-store.conf` only once. After you change the file, kill the processes
-that use it. launchd starts the daemons again with the new settings, and the App Store reads them the
-next time you open it.
+| `HAKIOS_FIX_ICONS=1` | amp-api sometimes answers with a placeholder `iconArtwork` next to a real `artwork`. The library points the placeholder at the real picture. |
 
 ## Check it on the phone
 
-`/var/sapd.log`:
+Its messages go nowhere by default (`>> /dev/null` in `rc.jobs`). Run by hand it says:
 
 ```
 sapd: listening on 127.0.0.1:8099        right after boot
@@ -167,8 +123,7 @@ sapd: signer ready                       once Wi-Fi is up and the setup handshak
 sign(47 bytes) -> signature 485 bytes    one line per signature asked for
 ```
 
-Before Wi-Fi connects, sapd may log `warning: initial signer setup failed (will retry on first
-request)`. This is normal: the first `/sign` request sets the signer up again. In the boot log, the
+Before Wi-Fi connects it logs `warning: signer setup failed (again in ...)`. This is normal. In the boot log, the
 signing library adds lines like `hakios: mescal: … -> sapd … bytes`. The App Store then opens on Today
 with its stories, and Weather shows the forecast.
 
@@ -176,8 +131,7 @@ with its stories, and Weather shows the forecast.
 
 | What you see | What to check |
 | --- | --- |
-| There is no `/var/sapd.log` | The RAM disk was built without `STOREFRONT=1`, so there is no boot job. Or the system image was built without `SAPD_DIR`: then there is no `/usr/local/sapd`, the boot job fails without a message, and the store falls back to the phone's own path. |
-| `listening`, but no `signer ready`, and `sign(…) failed` lines | Whether the phone can reach `s.mzstatic.com` and `fpinit.itunes.apple.com`, and whether the four files are in `/usr/local/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/`. |
+| `listening`, but no `signer ready`, and `sign(…) failed` lines | Whether the phone can reach `s.mzstatic.com` `fpinit.itunes.apple.com` and `swcdn.apple.com`, and whether the four files are in `/private/var/hakios/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/`. |
 | `hakios: mescal: … sapd gave nothing, falling back` | sapd is not running or does not answer on `127.0.0.1:8099`. |
 | Signatures are made, but the App Store stays on Loading or Today is empty | `STORE_PROCS` and the switches above, and the contents of `/var/hakios-store.conf` on the phone. |
 | Apple answers 429 after many App Store restarts in a row | Apple's rate limit. Wait about 15 minutes. |

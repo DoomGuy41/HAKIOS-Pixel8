@@ -6,6 +6,7 @@
 #   loader        the UEFI program that starts the kernel
 #   mesa, metal   Mesa's Mali compiler for iOS, then the Metal driver
 #   user          our libraries and programs for iOS, and the SSH server
+#   signer        the App Store's and Weather's request signer (hakios/tools/sapd; needs Go 1.25)
 #   small         the small image /hakios (ios26/root26-darwin.apfs) with the phone's firmware
 #   system        the system image (ios26/system26-full.apfs, 11 GB)
 #   userdata      out/userdata.simg: system image and an empty /private/var. KEEP_VAR=1: the phone's /private/var stays
@@ -22,7 +23,7 @@ FB=${FASTBOOT:-fastboot}; N=${USERDATA_BLOCKS:-28675605}
 export VAR_BLOCKS=$((N - 2900229))                                 # (what darwin, 64 MiB, and darwinfull, 11264 MiB, leave: tools/mkdarwin.py)
 mkdir -p "$R/out" "$IOS"
 say() { echo "== $*"; }
-[ $# -gt 0 ] || { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[ $# -gt 0 ] || { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 
 do_unpack() { "$H/darwin/tools/unpack.sh" "$1" "$IOS"; }
 do_kernel() { "$H/kernel/build.sh"; }
@@ -35,6 +36,10 @@ do_loader() { "$H/arch/arm64/boot/build.sh"; }
 do_mesa() { "$R/mesa/fetch.sh"; IOS_ARCH=arm64e "$H/components/metal/plugin/tools/mk-mesa-pan.sh"; }
 do_metal() { "$H/darwin/userland/metal.sh"; }
 do_user() { "$R/tools/keys.sh"; "$H/darwin/userland/inj26.sh"; "$H/darwin/userland/ssh.sh"; }
+do_signer() {
+	[ -x "$IOS/sapd/sapd-ios" ] || PATH=/usr/lib/go-1.25/bin:$PATH NO_ASSETS=1 SDK=$THEOS/sdks/iPhoneOS16.5.sdk LD64=$THEOS/toolchain/linux/iphone/bin/ld \
+		sh "$H/tools/sapd/build-ios.sh" "$IOS/sapd"
+}
 do_small() { "$H/darwin/userland/root26-darwin.sh"; }
 do_system() {
 	(source "$H/darwin/userland/env.sh"
@@ -61,7 +66,7 @@ in_fastboot() {
 }
 do_flash-userdata() { in_fastboot; "$FB" flash userdata "$R/out/userdata.simg"; }
 do_flash() { in_fastboot; "$FB" flash boot_a "$R/out/boot.img"; "$FB" --set-active=a; "$FB" reboot; }
-do_all() { for s in kernel dyld loader mesa metal user small system userdata boot; do say $s; do_$s; done; }
+do_all() { for s in kernel dyld loader mesa metal user signer small system userdata boot; do say $s; do_$s; done; }
 
 while [ $# -gt 0 ]; do
 	s=$1; shift

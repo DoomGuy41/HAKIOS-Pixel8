@@ -153,6 +153,18 @@ new_sig_from_data(id self, SEL _cmd, id data, NSInteger type, id bag)
 	return old_sig_from_data(self, _cmd, data, type, bag);
 }
 
+static const char bare_key;     /* marks a signer that stands in */
+
+/* what a stand-in cannot do: Apple's code would work on a session that was never made */
+static id
+refused(NSError **error)
+{
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"AMSErrorDomain" code:0 userInfo:@{ NSLocalizedDescriptionKey: @"No signer on this device" }];
+	}
+	return nil;
+}
+
 /*
  * The real signing primitive on iOS 27: -[AMSMescalFairPlay signData:error:]. It is this method that runs
  * the FairPlay crypto -- getHardwareInfo (our C hook), then SAPInit (fails -42605 on this phone), then the
@@ -176,6 +188,9 @@ new_fp_signData(id self, SEL _cmd, id data, NSError **error)
 	}
 	say("hakios: mescal: AMSMescalFairPlay signData %lu bytes -> sapd gave nothing, falling back to FairPlay\n",
 	    (unsigned long)[data length]);
+	if (objc_getAssociatedObject(self, &bare_key) != nil) {
+		return refused(error);
+	}
 	return old_fp_signData(self, _cmd, data, error);
 }
 
@@ -205,7 +220,17 @@ new_fp_initType(id self, SEL _cmd, id type, id logKey, NSError **error)
 		*error = nil;
 	}
 	say("hakios: mescal: AMSMescalFairPlay initWithMescalType failed (SAPInit); a bare signer stands in for sapd\n");
-	return class_createInstance(objc_getClass("AMSMescalFairPlay"), 0);
+	/*
+	 * The caller owns what an init returns. This function is not one to the compiler, which hands its result over unowned: without
+	 * the retain below the signer was freed under its user, and Weather and its widget died in objc_msgSend or with
+	 * "-[OS_os_log exchangeData:error:]: unrecognized selector" (2026-12-24).
+	 */
+	id bare = class_createInstance(objc_getClass("AMSMescalFairPlay"), 0);
+	if (bare != nil) {
+		objc_setAssociatedObject(bare, &bare_key, @YES, OBJC_ASSOCIATION_RETAIN);
+		(void)CFBridgingRetain(bare);
+	}
+	return bare;
 }
 
 static char (*old_fp_isComplete)(id, SEL);
@@ -255,6 +280,9 @@ new_fp_exchange(id self, SEL _cmd, id data, NSError **error)
 {
 	say("hakios: mescal: AMSMescalFairPlay exchangeData called (%lu bytes) -- SAP handshake step\n",
 	    (unsigned long)[data length]);
+	if (objc_getAssociatedObject(self, &bare_key) != nil) {
+		return refused(error);
+	}
 	return old_fp_exchange(self, _cmd, data, error);
 }
 

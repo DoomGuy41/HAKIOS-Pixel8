@@ -1,0 +1,7 @@
+# What sileo_setup fetches, once per installation: SHA-256, name kept, address. The first is the bootstrap, the rest are packages.
+a99b39bb0344ee3b42bb961325038dceae7daaec500976f3b822cf36cccf020a bootstrap.tar.zst https://apt.procurs.us/bootstraps/1800/bootstrap-iphoneos-arm64.tar.zst
+1ba223fed06d40d58e6d944e566519ee43d59af7d704fe2f9722d3e27cb428d3 launchctl.deb https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1800/launchctl/launchctl_1:1.2.0_iphoneos-arm64.deb
+fd0515ccc41989fd23e90cac8db99c1bd45a3239e014efa2a48f08e815902823 debianutils.deb https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1800/debianutils/debianutils_5.19_iphoneos-arm64.deb
+dde2cac0a26aba812cfd43a1928a7e56f35e5018257792a7f071f34098a1b1a4 ellekit.deb https://ellekit.space/pool/ellekit_0.4.5_iphoneos-arm64.deb
+96733512819f7bfddb7b010df1e2b81f3a19edd2209102b958f39d0d3d242de0 preferenceloader.deb https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1800/preferenceloader_2.2.6-1_iphoneos-arm64.deb
+8e3c90e5a7d32f4ca207a0ac30d3cfa8a13dca86a2b4e11cb3f9e5c68d7bc97a sileo.deb https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1800/sileo/org.coolstar.sileo_2.5.1_iphoneos-arm64.deb

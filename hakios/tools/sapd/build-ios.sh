@@ -22,8 +22,8 @@ mkdir ipatool/cmd/sapd
 cp "$src/main.go" ipatool/cmd/sapd/
 mkdir ipatool/cmd/sap-assets
 cp "$src/cache.go.in" ipatool/cmd/sap-assets/main.go
-# ipatool validates all four files and obtains any missing bundle from Apple's update.
-(cd ipatool && XDG_CACHE_HOME="$cache" go run ./cmd/sap-assets)
+# ipatool validates all four files and obtains any missing bundle from Apple's update. (NO_ASSETS=1: the phone does that itself.)
+[ -n "${NO_ASSETS:-}" ] || (cd ipatool && XDG_CACHE_HOME="$cache" go run ./cmd/sap-assets)
 
 archive=${UNICORN_TARBALL:-$work/unicorn.tar.gz}
 if [ -z "${UNICORN_TARBALL:-}" ]; then
@@ -53,8 +53,8 @@ CGO_ENABLED=1 GOOS=ios GOARCH=arm64 CC="$work/clang" \
     CGO_LDFLAGS="-Wl,-force_load,$work/build/libunicorn.a -Wl,-export_dynamic -framework CoreFoundation -framework IOKit" \
     go build -trimpath -ldflags='-s -w' -o "$stage/sapd-ios" ./cmd/sapd
 ldid -S"$src/sapd-ent.plist" "$stage/sapd-ios"
-mkdir -p "$stage/sap-cache/apple-assets-v2"
-for file in CommerceKit CommerceCore CoreFP CoreFP.icxs; do
+[ -n "${NO_ASSETS:-}" ] || mkdir -p "$stage/sap-cache/apple-assets-v2"
+[ -n "${NO_ASSETS:-}" ] || for file in CommerceKit CommerceCore CoreFP CoreFP.icxs; do
     cp "$cache/ipatool/sap/apple-assets-v2/$file" "$stage/sap-cache/apple-assets-v2/"
 done
 mv -T "$stage" "$out"

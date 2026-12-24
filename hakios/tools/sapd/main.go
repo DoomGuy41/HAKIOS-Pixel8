@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/majd/ipatool/v2/internal/sap"
 )
@@ -92,27 +93,29 @@ func handleSign(w http.ResponseWriter, r *http.Request) {
 func main() {
 	// Listen first, warm in the background. On the phone sapd is started at boot, before the Wi-Fi is up, so
 	// the SAP setup handshake (cert GET + setup POST) would block or fail here; doing it up front then kept
-	// sapd from ever reaching ListenAndServe, and nothing answered 127.0.0.1:8099. The warm-up is a best
-	// effort now -- if it fails because the network is not up yet, the first real /sign rebuilds the signer
-	// once the App Store or Weather asks for a signature, by when the Wi-Fi has joined.
+	// sapd from ever reaching ListenAndServe, and nothing answered 127.0.0.1:8099.
 	log.SetOutput(os.Stderr)
-	// The SAP asset cache (CoreFP, storeagent) is a sibling directory, <dir of this binary>/sapd-home, so its
-	// Library/Caches/ipatool/sap is where assets.Load reads. On the phone the boot job runner (init) forces a
-	// fixed HOME=/var/mobile and cannot take a HOME= prefix, so sapd sets its own HOME here, before anything
-	// reads os.UserCacheDir(). (Harmless on the host, where sapd is run from the build directory with the real
-	// HOME; there the cache is ~/.cache, reached through the host HOME, which this only overrides to a sibling
-	// that does not exist, so set it only when that sibling's cache is actually present.)
+	// The SAP asset cache (CoreFP and what it needs, 37 MB) is in HOME/Library/Caches/ipatool/sap. The boot job runner (init) forces
+	// HOME=/var/mobile, so sapd sets its own before anything reads os.UserCacheDir(): sapd-home beside this binary when the files are
+	// there, else (on the phone) a folder of the data partition, where the engine puts them itself, fetched from Apple's own servers.
 	if exe, err := os.Executable(); err == nil {
 		home := filepath.Join(filepath.Dir(exe), "sapd-home")
 		if _, err := os.Stat(filepath.Join(home, "Library", "Caches", "ipatool", "sap")); err == nil {
 			os.Setenv("HOME", home)
+		} else if home = "/private/var/hakios/sapd-home"; os.MkdirAll(home, 0o700) == nil {
+			os.Setenv("HOME", home)
 		}
 	}
 	go func() {
-		if _, err := get(); err != nil {
-			log.Printf("warning: initial signer setup failed (will retry on first request): %v", err)
-		} else {
-			log.Printf("sapd: signer ready")
+		// (no network yet, or none for days: asked again, less and less often)
+		for wait := 10 * time.Second; ; wait = min(wait*2, 10*time.Minute) {
+			_, err := get()
+			if err == nil {
+				log.Printf("sapd: signer ready")
+				return
+			}
+			log.Printf("warning: signer setup failed (again in %v): %v", wait, err)
+			time.Sleep(wait)
 		}
 	}()
 	http.HandleFunc("/sign", handleSign)

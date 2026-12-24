@@ -3,9 +3,9 @@
 On a Linux PC, from nothing to a running phone. Made on Ubuntu 26.04 with LLVM 21 (6 cores, 30 GB of RAM); no other system has been tried.
 Keep 80 GB of disk free.
 
-**What was checked from a fresh copy of this repository:** the firmware step, `kernel`, `loader`, `mesa`, `metal`, `user`, `small` and `boot`; the results
-match the image the phone runs. `unpack`, `dyld`, `system` and `userdata` were not run again from here, nor was this copy's `boot.img` started on a
-phone. The scripts of part 5 are new and have not been run on the phone in this form.
+**What was checked from a fresh copy of this repository:** `kernel`, `loader`, `mesa`, `metal`, `user`, `signer` and `small`: they make the compiled parts
+the [installer](https://github.com/DoomGuy41/Pixel8-ios-flasher) puts on phones. The steps that need the IPSW (`unpack`, `dyld`, `system`, `userdata`)
+were not run again from here; the installer does their work in its own way, and that is what was tried on a phone from start to end.
 
 ## 1. What you need
 
@@ -18,7 +18,7 @@ photos, the eSIM's codes. Keep Google's [factory image](https://developers.googl
 sudo apt install build-essential git curl python3 python3-venv perl rsync xz-utils zstd unzip 7zip flex bison m4 gawk \
   autoconf automake pkg-config clang lld llvm llvm-21-dev libclang-21-dev libclang-cpp21-dev libclc-21-dev libllvmspirvlib-21-dev \
   spirv-tools spirv-tools-dev glslang-tools libdrm-dev libexpat1-dev zlib1g-dev libssl-dev uuid-dev meson ninja-build cmake gcc-aarch64-linux-gnu acpica-tools nasm \
-  qemu-user apfsprogs e2fsprogs mkbootimg android-sdk-libsparse-utils fastboot openssh-client usbmuxd
+  golang-1.25-go qemu-user apfsprogs e2fsprogs mkbootimg android-sdk-libsparse-utils fastboot openssh-client usbmuxd
 ```
 
 **Two more tools:**
@@ -73,6 +73,7 @@ files, the sensors work without calibration. **Never erase `persist`**: no facto
 | `loader` | `loader.efi`, with the iPhone's identity from the IPSW's device tree |
 | `mesa`, `metal` | Mesa's Mali code for iOS; the Metal driver |
 | `user` | Our libraries and programs for iOS; the SSH server, with keys made for you in `ssh/` |
+| `signer` | The App Store's and Weather's request signer (`hakios/tools/sapd`) |
 | `small` | The small image `/hakios` |
 | `system` | The system image, 11 GB |
 | `userdata` | `out/userdata.simg` |
@@ -104,10 +105,12 @@ With the phone on the cable (`usbmuxd` running):
 ```sh
 tools/p.sh "echo hello"             # a command on the phone, as root
 tools/gnssfw.sh                     # GPS: Broadcom's programs, once
-tools/sileo.sh                      # Sileo, apt and ElleKit, once
-tools/store.sh                      # App Store signer, once (needs golang-1.25-go in front on the PATH; see the README for how far it gets)
 tools/p.sh /hakios/bin/rb           # restart ("rb fastboot": into the bootloader)
 ```
+
+Sileo (with Procursus' `apt` and ElleKit) and the parts of Apple's that the App Store's and Weather's signer needs are fetched by the phone itself,
+from their own servers, at its first network connection: about 25 MB and one minute. Sileo's log is `/private/var/hakios/sileo_setup.log`; an empty
+file `/private/var/hakios/no-sileo` made before that keeps Sileo away.
 
 ## 6. Changing something
 
