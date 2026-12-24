@@ -4,11 +4,12 @@ iOS 26.6.2 (the iPhone 15 Pro's, build 23G90) running natively on a Google Pixel
 emulator. Apple's open-source XNU kernel, ported by [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) and given drivers for the
 Pixel's hardware here, starts Apple's own system from the phone's storage: launchd, SpringBoard, the apps.
 
-This repository holds **source code only**. Apple's system, Google's firmware and Broadcom's programs are not in it: you take them from
+This branch holds **source code only**. Apple's system, Google's firmware and Broadcom's programs are not in it: you take them from
 your own IPSW and your phone's factory image, with the scripts here. How to build: **[docs/BUILDING.md](docs/BUILDING.md)**.
 
 **An installer with a window**, one file for Windows, macOS or Linux, with nothing to build: [Pixel8-ios-flasher](https://github.com/DoomGuy41/Pixel8-ios-flasher) ([download](https://github.com/DoomGuy41/Pixel8-ios-flasher/releases),
-experimental). Its images have run on the phone; a whole installation with it has not been done yet.
+experimental). Its images have run on the phone; a whole installation with it has not been done yet. It fetches our compiled kernel, drivers and
+libraries from the [`prebuilt`](https://github.com/DoomGuy41/HAKIOS-Pixel8/tree/prebuilt) branch of this repository.
 
 [![The installer](https://raw.githubusercontent.com/DoomGuy41/Pixel8-ios-flasher/main/docs/prepare.png)](https://github.com/DoomGuy41/Pixel8-ios-flasher)
 
