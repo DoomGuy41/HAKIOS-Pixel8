@@ -1,0 +1,19 @@
+## @file
+#  Pixel 8 (shiba, Google Tensor G3 "zuma") UEFI platform package.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  DEC_SPECIFICATION              = 0x0001001B
+  PACKAGE_NAME                   = ShibaPkg
+  PACKAGE_GUID                   = 5d1b6c0e-3a0a-4f1e-9a52-8b5f3c1e7a00
+  PACKAGE_VERSION                = 0.1
+
+[Includes]
+  Include
+
+[Guids]
+  gShibaTokenSpaceGuid = { 0x5d1b6c0e, 0x3a0a, 0x4f1e, { 0x9a, 0x52, 0x8b, 0x5f, 0x3c, 0x1e, 0x7a, 0xff } }
+
+[PcdsFixedAtBuild]
+  ## Seconds before an automatic reset once BDS is reached (bring-up: back to Linux to read the log). 0 = never.
+  gShibaTokenSpaceGuid.PcdShibaAutoResetSeconds|0|UINT32|0x00000001

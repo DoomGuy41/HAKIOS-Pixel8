@@ -1,0 +1,18 @@
+/dts-v1/;
+// Google Tensor G3 (zuma). From the Pixel 8's live device tree (WinOnP8/hwinfo/live/fdt.dts).
+/ {
+	name = "zuma";
+	description = "Google Tensor G3";
+	platform {
+		io-base = <0x10000000>;         // the SoC's peripherals (ShibaPlatformLib maps 0x10000000-0x1fffffff as MMIO)
+		io-size = <0x10000000>;
+		gic-dist = <0x10400000>;        // interrupt-controller@10400000, arm,gic-v3
+		gic-redist = <0x10440000>;
+		gic-redist-size = <0x200000>;
+		gic-redist-stride = <0x20000>;
+		cores = <9>;                    // cpu@0 ... cpu@800 (4x A510, 4x A715, X3); the loader gives the kernel 8: an A510 makes room for the X3
+		core-shift = <8>;
+		small-cores = <0x0f>;           // capacity-dmips-mhz 0xc1 on cpu@0-300
+		psci = "smc";                   // the monitor traps SMC (HCR_EL2.TSC), handles CPU_ON, passes the rest on
+	};
+};

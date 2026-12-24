@@ -1,0 +1,28 @@
+## @file
+#  QEMU helper: SSDT for the UFS device, then the Windows Boot Manager.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = SsdtLoader
+  FILE_GUID                      = 5d1b6c0e-3a0a-4f1e-9a52-8b5f3c1e7a40
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = SsdtLoaderEntry
+
+[Sources]
+  SsdtLoader.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  DevicePathLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+
+[Protocols]
+  gEfiAcpiTableProtocolGuid
+  gEfiLoadedImageProtocolGuid

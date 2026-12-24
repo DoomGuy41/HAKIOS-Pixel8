@@ -1,0 +1,90 @@
+/** @file
+  PPTT: processor topology and caches, so Windows sees one package of 9 cores sharing the L3 instead of nine
+  one-core packages each with a private L3 (what it assumed without this table, 2026-11-29).
+
+  Topology: the DT's cpu-map has a single cluster0 holding core0..core8 (one DynamIQ cluster, its DSU L3 shared by
+  every core): one physical package node, nine leaf nodes whose ACPI Processor IDs are the MADT GICC UIDs 0..8
+  (DSDT CPU0..CPU8 _UID).
+  Caches: the geometry each core's CCSIDR reports, as Windows read it on the phone without a PPTT (menu8,
+  GetLogicalProcessorInformationEx): Cortex-A510 (cpu0-3) L1I/L1D 32 KB 4-way, L2 128 KB 8-way; Cortex-A715
+  (cpu4-7) L1I/L1D 64 KB 4-way, L2 256 KB 8-way; Cortex-X3 (cpu8) L1I/L1D 64 KB 4-way, L2 1 MB 8-way; L3 8 MB
+  16-way; 64-byte lines. L1 and L2 are described private to each core (CCSIDR does not tell sharing and the DT has
+  no cache nodes), the L3 belongs to the package. NextLevelOfCache only links caches private to the same node
+  (ACPI 6.4 5.2.29.2): L1 -> L2 in each core, the L2 ends its chain, so the L3 is found on the package node and
+  read as shared (Linux's acpi_find_cache_node walks a leaf's chain first and would make a linked L3 private).
+  Each core lists its L1D and L1I, the L2 is reached through them. Allocation and write policy are left invalid (not readable from
+  CCSIDR since Armv8.3).
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+#include "ShibaAcpi.h"
+#include <IndustryStandard/Acpi64.h>
+
+#pragma pack (1)
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR    Node;
+  UINT32                                   Res[1];
+} SHIBA_PPTT_PACKAGE;
+
+typedef struct {
+  EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR    Node;
+  UINT32                                   Res[2];      // L1D, L1I (each -> L2)
+  EFI_ACPI_6_4_PPTT_STRUCTURE_CACHE        L1D;
+  EFI_ACPI_6_4_PPTT_STRUCTURE_CACHE        L1I;
+  EFI_ACPI_6_4_PPTT_STRUCTURE_CACHE        L2;
+} SHIBA_PPTT_CORE;
+
+typedef struct {
+  EFI_ACPI_DESCRIPTION_HEADER          Header;
+  SHIBA_PPTT_PACKAGE                   Package;
+  EFI_ACPI_6_4_PPTT_STRUCTURE_CACHE    L3;
+  SHIBA_PPTT_CORE                      Core[9];
+} SHIBA_PPTT;
+#pragma pack ()
+
+#define OFF(f)  ((UINT32)OFFSET_OF (SHIBA_PPTT, f))
+
+// Flags: size, sets, associativity, cache type, line size and cache ID valid.
+#define CACHE_FLAGS  { 1, 1, 1, 0, 1, 0, 1, 1, 0 }
+
+// Cache type: 0 data, 1 instruction, 2 unified (attributes: allocation, type, write policy).
+#define CACHE(next, size, ways, type, id)                                                     \
+  { EFI_ACPI_6_4_PPTT_TYPE_CACHE, sizeof (EFI_ACPI_6_4_PPTT_STRUCTURE_CACHE), { 0, 0 },          \
+    CACHE_FLAGS, next, size, (size) / ((ways) * 64), ways, { 0, type, 0, 0 }, 64, id }
+
+#define CORE(n, l1, l2)                                                                         \
+  {                                                                                             \
+    { EFI_ACPI_6_4_PPTT_TYPE_PROCESSOR, sizeof (EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR) + 2 * 4, \
+      { 0, 0 }, { 0, 1, 0, 1, 0, 0 }, OFF (Package), n, 2 },                                    \
+    { OFF (Core[n].L1D), OFF (Core[n].L1I) },                                                   \
+    CACHE (OFF (Core[n].L2), l1, 4, 0, 0x100 + (n) * 4),                                       \
+    CACHE (OFF (Core[n].L2), l1, 4, 1, 0x101 + (n) * 4),                                       \
+    CACHE (0, l2, 8, 2, 0x102 + (n) * 4)                                                       \
+  }
+
+SHIBA_PPTT  Pptt = {
+  SHIBA_ACPI_HEADER (
+    EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_STRUCTURE_SIGNATURE,
+    SHIBA_PPTT,
+    EFI_ACPI_6_4_PROCESSOR_PROPERTIES_TOPOLOGY_TABLE_REVISION
+    ),
+  {
+    // Physical package, no processor container: ID invalid; cores differ: not identical.
+    { EFI_ACPI_6_4_PPTT_TYPE_PROCESSOR, sizeof (EFI_ACPI_6_4_PPTT_STRUCTURE_PROCESSOR) + 4, { 0, 0 },
+      { 1, 0, 0, 0, 0, 0 }, 0, 0, 1 },
+    { OFF (L3) }
+  },
+  CACHE (0, 8 * 1024 * 1024, 16, 2, 1),
+  {
+    CORE (0, 32 * 1024, 128 * 1024),
+    CORE (1, 32 * 1024, 128 * 1024),
+    CORE (2, 32 * 1024, 128 * 1024),
+    CORE (3, 32 * 1024, 128 * 1024),
+    CORE (4, 64 * 1024, 256 * 1024),
+    CORE (5, 64 * 1024, 256 * 1024),
+    CORE (6, 64 * 1024, 256 * 1024),
+    CORE (7, 64 * 1024, 256 * 1024),
+    CORE (8, 64 * 1024, 1024 * 1024)
+  }
+};
+
+VOID *CONST  ReferenceAcpiTable = &Pptt;

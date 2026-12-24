@@ -1,0 +1,613 @@
+#!/bin/bash
+# The small image (/hakios) for an iOS 26/27 boot towards SpringBoard, and the launchd jobs.
+#
+# The image is made here from the first generation's sources (darwin/userland/env.sh: US): its init and stage0,
+# our arm64e libraries (inj26.sh, in $OBJ), the template of /private/var (darwin/tools/unpack.sh's var.skel)
+# and the phone's own firmware (tools/firmware.sh of the repository's top, never published). The jobs are made from iOS's own
+# plists (US/mkjobs.py: the named jobs as they are, every other job with Mach services on demand only) into
+# $IOS/jobs26, for the system image (LAUNCHDAEMONS=$IOS/jobs26 mkimage26.py): iOS 26's launchd takes a job
+# for a system service only when its plist is on the system volume.
+# Writes $IOS/root26-darwin.apfs, $IOS/jobs26, $OBJ/stage0 (the system image's /sbin/launchd) and $IOS/flashboot.apfs
+# (the RAM part of a boot whose system image is on the flash).
+# JOBS="label ..." replaces the named jobs; OSLOG as for mkjobs.py; RC_JOBS=FILE: what com.hakios.demo runs.
+# SHARE=1: an image that is going to somebody else, without this phone's sensor calibration and this machine's ssh keys.
+# (pipefail: mkapfs.py's output goes through tail, which would otherwise hide a failed image)
+set -eo pipefail
+RN=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=env.sh
+source "$RN/userland/env.sh"
+sed_inplace() {
+	if [ "$(uname -s)" = Darwin ]; then sed -i '' "$@"; else sed -i "$@"; fi
+}
+T=$IOS/root26-darwin-tree
+JOBS=${JOBS-"
+	com.apple.notifyd com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.system com.apple.logd
+	com.apple.syslogd com.apple.distnoted.xpc.daemon com.apple.diagnosticd com.apple.fseventsd
+	com.apple.containermanagerd com.apple.containermanagerd.system com.apple.runningboardd
+	com.apple.backboardd com.apple.mobile.usermanagerd com.apple.mobilegestalt.xpc com.apple.lsd
+	com.apple.powerd com.apple.analyticsd com.apple.logd_helper
+	com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd
+	com.apple.SpringBoard
+	com.apple.wifid
+	com.apple.mobile.lockdown
+"}
+# (wifid: iOS's Wi-Fi daemon, which Settings shows Wi-Fi through; the kernel answers its Apple80211 requests,
+# bsd/dev/board/apple80211.c. Where there is no radio it starts, finds none and waits.)
+# (lockdownd: the keeper of the device's name -- Settings > General > About's name is set through it, it writes the
+# system configuration's ComputerName, which bluetoothd follows and names its radio by; it has no Mach service, only
+# its sockets, so it is named here rather than left to mkjobs.py --rest. devname_test sets and reads the name.)
+[ -f "$OBJ/libhakios.dylib" ] || { echo "root26-darwin.sh: no libraries in $OBJ: darwin/userland/inj26.sh first" >&2; exit 1; }
+[ -s "$IOS/var.skel" ] || { echo "root26-darwin.sh: no $IOS/var.skel: darwin/tools/unpack.sh makes it" >&2; exit 1; }
+
+# --- our programs ------------------------------------------------------------------------------------
+# process 1 and the job runner (init), and the system image's /sbin/launchd (stage0, which mounts this
+# image on /hakios and starts init): static, without libc or dyld (libmini)
+CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
+LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
+$CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
+$CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"
+for prog in init stage0 child var_store; do
+	$CC -I"$RN/../lib/libmini" $LD -o "$OBJ/$prog" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+done
+# what the default job list asks the network (net_test waitaddr), as the libraries are: arm64e, pacstrip
+$DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o "$OBJ/net_test" "$US/src/net_test.m"
+pac_strip "$OBJ/net_test"
+# touches, buttons and notifications for job lists (RC_JOBS=...; usage in its source): a swipe up unlocks, as a finger does
+$DYN -o "$OBJ/rwtouch" "$US/src/rwtouch.c"
+pac_strip "$OBJ/rwtouch"
+# restarts the phone, to fastboot if asked (/dev/hakios-reboot; tools/flash.sh and tools/cycle.sh need it)
+$DYN -o "$OBJ/rb" "$RN/userland/rb.c"
+pac_strip "$OBJ/rb"
+# the read-write APFS volume tried through the system calls against a model (userland/src/apfsrw_test.c)
+$DYN -o "$OBJ/apfsrw_test" "$US/src/apfsrw_test.c"
+pac_strip "$OBJ/apfsrw_test"
+# XTRA, Qualcomm's predicted orbits, fetched for the modem's GNSS receiver and given to the kernel (darwin/userland/xtra_fetch.m)
+$DYN -fobjc-arc -framework Foundation -o "$OBJ/xtra_fetch" "$RN/userland/xtra_fetch.m"
+pac_strip "$OBJ/xtra_fetch"
+# the Pixel 8's satellite receiver: Broadcom's Android software on Darwin (components/location/broadcom; its files: tools/gnssfw.sh)
+GB="$RN/../components/location/broadcom"
+$DYN -Wall -Wno-unused-parameter -lz -o "$OBJ/hgnss" "$GB/hgnss.c" "$GB/elf.c" "$GB/bionic.c"
+pac_strip "$OBJ/hgnss"
+# the system's sleep from a shell (darwin/userland/pm_test.c: what keeps it awake, sleep now, a wake asked for)
+$DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ/pm_test" "$RN/userland/pm_test.c"
+pac_strip "$OBJ/pm_test"
+# /dev/mali0's panthor uAPI (drivers/board/zuma_panthor.c, zgpu_panthor=1): darwin/userland/pt_test.c
+$DYN -o "$OBJ/pt_test" "$RN/userland/pt_test.c"
+pac_strip "$OBJ/pt_test"
+# the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
+$DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
+pac_strip "$OBJ/torch_test"
+# how the last boot ended, when it was no ordinary restart: its last messages into /var/root/lastlog (a line of rc.jobs)
+$DYN -o "$OBJ/lastlog" "$RN/userland/lastlog.c"
+pac_strip "$OBJ/lastlog"
+# the microphone as an application records from it, through AVAudioRecorder (components/audio/record_test.c: SECONDS; no
+# sound is played), with the entitlement TCC asks of a recorder
+$DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
+pac_strip "$OBJ/record_test"
+"$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/record_test"
+# the device's name as Settings > General > About sets it, through lockdownd, and read back from its keepers
+# (darwin/userland/devname_test.c: devname_test [NAME]), with the entitlements lockdownd asks of a client that sets it and
+# configd of one that reads it
+$DYN -framework CoreFoundation -framework SystemConfiguration -o "$OBJ/devname_test" "$RN/userland/devname_test.c"
+pac_strip "$OBJ/devname_test"
+"$LDID" -S"$RN/userland/devname_test.entitlements" "$OBJ/devname_test"
+# Bluetooth LE as an application reaches it, through CoreBluetooth (darwin/userland/blue_test.m: blue_test adv | scan |
+# connect UUID), with the entitlement TCC asks of it
+$DYN -fobjc-arc -framework Foundation -framework CoreBluetooth -o "$OBJ/blue_test" "$RN/userland/blue_test.m"
+pac_strip "$OBJ/blue_test"
+"$LDID" -S"$RN/userland/blue_test.entitlements" "$OBJ/blue_test"
+# the system's log as it is written (darwin/userland/oslog/oslog.m: oslog [PREDICATE]; oslog --boot, a line of rc.jobs, with
+# boot-arg oslog=NAME,...): XPC services and extensions are heard only this way, their stderr goes nowhere
+$DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
+pac_strip "$OBJ/oslog"
+"$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
+$DYN -Wall -Wextra -o "$OBJ/zusb_sh" "$RN/userland/zusb_sh.c"
+pac_strip "$OBJ/zusb_sh"
+"$LDID" -Cadhoc -S "$OBJ/zusb_sh"
+$DYN -Wall -Wextra -o "$OBJ/ptp_responder" "$RN/userland/ptp_responder.c"
+pac_strip "$OBJ/ptp_responder"
+"$LDID" -Cadhoc -S "$OBJ/ptp_responder"
+
+# --- the tree ----------------------------------------------------------------------------------------
+rm -rf "$T"
+mkdir -p "$T/sbin" "$T/bin" "$T/etc" "$T/lib" "$T/share" "$T/LaunchDaemons"
+cp "$OBJ/init" "$T/sbin/init"
+# what the media frameworks play: the IPSW's own list of the model, shown over the system image's (init.c), which has AV1 taken out
+mkdir -p "$T/media/D83" && cp "$IOS"/rootfs/System/Library/Frameworks/MediaToolbox.framework/D83/*.plist "$T/media/D83/"
+cp "$OBJ/child" "$T/bin/child"           # (init execs it and collects its exit status: one of its checks)
+# /private/var between boots (init/var_store.c): init unpacks the last one with boot-arg var_store=1, and the
+# job list's first line saves it when the run ends (ufs_write=1 lets it write darwin past the system's volumes)
+cp "$OBJ/var_store" "$T/bin/var_store"
+cp "$OBJ/net_test" "$T/bin/net_test"
+cp "$OBJ/devname_test" "$T/bin/devname_test"
+cp "$OBJ/oslog" "$T/bin/oslog"
+cp "$OBJ/blue_test" "$T/bin/blue_test"
+# EXTRA_BIN="FILE ...": more programs of ours for a job list (a probe), into /hakios/bin, through pacstrip as the others
+for f in ${EXTRA_BIN:-}; do
+	pac_strip "$f" "$T/bin/$(basename "$f")"
+	chmod 755 "$T/bin/$(basename "$f")"
+done
+cp "$OBJ/rwtouch" "$T/bin/rwtouch"
+cp "$OBJ/rb" "$T/bin/rb"
+cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
+"$LDID" -S "$T/bin/apfsrw_test"
+cp "$OBJ/torch_test" "$T/bin/torch_test"
+cp "$OBJ/lastlog" "$T/bin/lastlog"
+cp "$OBJ/pt_test" "$T/bin/pt_test"
+cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
+cp "$OBJ/hgnss" "$T/bin/hgnss"
+"$LDID" -S "$T/bin/hgnss"
+cp "$OBJ/pm_test" "$T/bin/pm_test"
+"$LDID" -S "$T/bin/pm_test"
+cp "$OBJ/record_test" "$T/bin/record_test"
+# the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
+# this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
+# refuses keys whose file or directory anyone but their owner may write: 600 and 700
+for p in dropbear scp sh; do
+	[ -f "$OBJ/$p" ] && cp "$OBJ/$p" "$T/bin/$p"
+done
+if [ -z "$SHARE" ] && [ -d "$OBJ/ssh-keys" ] && [ -f "$T/bin/dropbear" ]; then
+	mkdir -p "$T/etc/ssh"
+	cp "$OBJ/ssh-keys/authorized_keys" "$OBJ/ssh-keys/dropbear_ed25519_host_key" "$T/etc/ssh/"
+	chmod 700 "$T/etc/ssh"
+	chmod 600 "$T/etc/ssh/"*
+	chmod 755 "$T" "$T/etc"         # (dropbear refuses keys under a directory others or the group may write)
+	echo "  ssh: the server, its shell and this machine's keys"
+fi
+# Metal's compiled stages from an earlier boot (darwin/tools/metal-cache-pull.sh takes them off a running phone into
+# $OBJ/metal-cache-seed): /private/var starts empty at every boot here, and without them every pipeline and every
+# specialisation of CoreAnimation's uber shader is compiled again the first time a frame needs it, mid-gesture. The
+# plug-in looks in /hakios/share/hakios-metal-cache after its own cache (HakiosMetalCA.m: HM_CACHE_SEED); a stage of
+# another build of the compiler is never taken (its name has the build in it), only room.
+SEED=${METAL_CACHE_SEED:-$OBJ/metal-cache-seed}
+if [ -d "$SEED" ] && [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ]; then
+	mkdir -p "$T/share/hakios-metal-cache"
+	cp "$SEED"/*.stage "$T/share/hakios-metal-cache/"
+	echo "  Metal: $(ls "$SEED"/*.stage | wc -l) compiled stages from an earlier boot ($(du -sh "$SEED" | cut -f1))"
+fi
+cp "$OBJ"/*.dylib "$T/lib/"
+cp "$US/rc.launchd" "$T/etc/rc"
+# the Metal plug-in's Mesa on the panthor uAPI of /dev/mali0 (components/mali/kbshim.c drmGetVersion; the kernel needs
+# zgpu_panthor=1, tools/features.sh). Default kbase until a cold boot works on panthor (backboardd hung, 2026-12-16);
+# GPU_KMD=panthor writes the flag (or, without reflashing: /private/var/db/hakios-metal-cache/gpu-panthor).
+rm -f "$T/etc/gpu-panthor"
+[ "${GPU_KMD:-kbase}" = kbase ] || : > "$T/etc/gpu-panthor"
+# /etc/hosts: pin the App Store catalog hosts to their IPv4. amp-api is served ONLY by Fastly (146.75.x);
+# the device, offered the IPv6 h3 edge first, sends a SYN that never comes back and the Today feed stays
+# empty (task status 0). Forcing the IPv4 A record here skips the IPv6/HTTPS-record path so the device
+# connects over plain TCP/HTTP2, the way the host reaches it. is*-ssl (image CDN) is Apple's own 17.253.x.
+cat > "$T/etc/hosts" <<'HOSTS'
+127.0.0.1	localhost
+255.255.255.255	broadcasthost
+::1		localhost
+146.75.119.6	amp-api.apps.apple.com
+146.75.119.6	amp-api-edge.apps.apple.com
+146.75.119.6	amp-api-search-edge.apps.apple.com
+17.253.39.131	is1-ssl.mzstatic.com
+17.253.39.131	is2-ssl.mzstatic.com
+17.253.39.133	is3-ssl.mzstatic.com
+17.253.39.134	is4-ssl.mzstatic.com
+17.253.39.131	is5-ssl.mzstatic.com
+HOSTS
+# (init reads it back and looks for "Darwin" at its start: one of its checks)
+python3 -c "import plistlib, sys; m = plistlib.load(open(sys.argv[1], 'rb')); print('Darwin with iOS', m['ProductVersion'], m['ProductBuildVersion'], 'user space, HakiOS')" \
+	"$IOS/BuildManifest.plist" > "$T/etc/motd"
+# 300000 bytes, byte i = (i*31 + (i>>8)) & 0xff; init verifies it through read() and mmap()
+python3 -c "import sys; sys.stdout.buffer.write(bytes((i*31 + (i>>8)) & 0xff for i in range(300000)))" > "$T/share/pattern.bin"
+# the template of /private/var, which init makes at every boot; the time zone's links point at the data the
+# system ships (the template's go in a circle until the time zone daemon has run), in this machine's zone
+cp "$IOS/var.skel" "$T/etc/var.skel"
+# the empty data volume on the flash (var_apfs=1): what init writes into /dev/rufs_darwin_var the first time
+# (tools/apfs/mkvarapfs.py: apfsprogs' mkapfs, the blocks it writes of 8 GiB; MKAPFS=, or the one on the PATH)
+MKAPFS=${MKAPFS:-$(command -v mkapfs || echo mkapfs)}
+if [ -x "$MKAPFS" ]; then
+	python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" "${VAR_BLOCKS:-25775376}" "$MKAPFS"   # (the blocks of the partition darwinvar: tools/mkdarwin.py says them)
+else
+	echo "root26-darwin.sh: no mkapfs ($MKAPFS): no empty data volume in the image (var_apfs=1 keeps the memory filesystem)" >&2
+fi
+zone=$(timedatectl show -p Timezone --value 2> /dev/null || readlink /etc/localtime 2> /dev/null | sed 's#.*/zoneinfo/##' || true)
+zone=${zone:-UTC}
+sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|' \
+	-e "s|^l\t/var/db/timezone/zoneinfo/[^\t]*\t/private/var/db/timezone/localtime\$|l\t/var/db/timezone/zoneinfo/$zone\t/private/var/db/timezone/localtime|" "$T/etc/var.skel"
+# ... and our files there (US/var): those under mobile/ are the user mobile's. The setup assistant is marked
+# done the way iOS 26's SetupAssistant and SpringBoard read it (with iOS 16.5's file unlocking started
+# Setup.app, whose screen the software renderer cannot draw)
+cp -r "$US/var" "$T/var"
+python3 - "$T/var/mobile/Library/Preferences/com.apple.purplebuddy.plist" <<'PY'
+import datetime, plistlib, sys
+p = sys.argv[1]
+d = plistlib.load(open(p, 'rb'))
+d.update(SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=99, ForceNoBuddy=True,
+         SetupState='SetupUsingAssistant', SetupLastExit=datetime.datetime(2026, 10, 1))
+plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
+PY
+printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\t501\t/private/var/mobile/Library/Preferences/ByHost\n' >> "$T/etc/var.skel"
+(cd "$T/var" && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
+	case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac
+	printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
+done >> "$T/etc/var.skel"
+printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
+# hakios-metal's cache of compiled stages (HakiosMetalCA.m: HM_CACHE_DIR), written by every process that draws with
+# the GPU, kept across boots by var_store. The plug-in's own mkdir fails in the window server, which may not write in
+# /private/var/db: without this line its cache went to /var/tmp, empty at every boot, and backboardd compiled its 200
+# and more stages anew each time -- most of its processor time in ir3 while the interface moved (hakios_prof=backboardd,
+# 25.11: ir3_legalize, merge_sets_interfere, ir3_spill at the top). Root's, open to all and sticky: each user keeps
+# its stages in a directory of its own inside it, HM_CACHE_DIR/UID, 0700 (hm_shared_cache_parent)
+printf 'd\t1777\t0\t0\t/private/var/db/hakios-metal-cache\n' >> "$T/etc/var.skel"
+# the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
+# every application (below)
+cat > "$T/etc/inject.conf" <<'CONF'
+/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system installd lsd
+/hakios/lib/libhakios-sb.dylib SpringBoard
+/hakios/lib/libhakios-statusbar.dylib @apps
+/hakios/lib/libhakios-app.dylib Sileo
+CONF
+# (libhakios-app: what killed Sileo, the prefix's application. libhakios-tweaks is not here: the kernel gives it to the programs
+# bin/tweakset names, kern.exec_tweaks.)
+# INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)
+[ -z "${INJECT_MORE:-}" ] || echo "$INJECT_MORE" >> $T/etc/inject.conf
+# LAYERS="NAME ...": these applications write down their layer tree on the notification com.hakios.layers
+[ -z "${LAYERS:-}" ] || echo "/hakios/lib/libhakios-layers.dylib $LAYERS" >> $T/etc/inject.conf
+# WAITSTACK_SB=1: libhakios.dylib in SpringBoard as well, for its thread sampler (boot-arg waitstack=sb, inject.c)
+[ -z "${WAITSTACK_SB:-}" ] || echo "/hakios/lib/libhakios.dylib SpringBoard" >> "$T/etc/inject.conf"
+# the phone's own firmware (tools/firmware.sh: firmware/fw beside this repository), uncompressed in the image: the drivers read
+# it where it lies in memory
+PLAIN=()
+FW=${PHONE_FW:-$(cd "$IOS_REPO/.." && pwd)/firmware/fw}
+if [ -d "$FW" ]; then
+	cp -r "$FW" "$T/fw"
+	[ -z "${SHARE:-}" ] || rm -f "$T/fw/usf.bin"      # (this phone's sensor calibration)
+	PLAIN=(--plain fw)
+	echo "  the phone's firmware: $(find "$T/fw" -type f | wc -l) files"
+else
+	echo "root26-darwin.sh: no firmware in $FW (tools/firmware.sh): no GPU, no Wi-Fi, no sound" >&2
+fi
+# the audio server's output device (inj26.sh): arm64e, in place of 16.5's arm64 one, which the audio server cannot load;
+# the system image links /System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver to it (mkimage26.py)
+mkdir -p "$T/lib/HakiosAudio.driver"
+cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
+cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
+# the Metal plug-in (darwin/userland/metal.sh), when it has been built: Metal opens it with boot-arg metal=1 through the
+# system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)
+if [ -f "$OBJ/HakiosMetal" ]; then
+	mkdir -p "$T/lib/HakiosMetal.bundle"
+	cp "$OBJ/HakiosMetal" "$T/lib/HakiosMetal.bundle/HakiosMetal"
+	cp "$IOS_REPO/components/metal/plugin/plugin/HakiosMetal.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
+	echo "  the Metal plug-in: lib/HakiosMetal.bundle"
+fi
+
+# mkjobs.py looks for the cryptexes beside the root filesystem, as ios165/ has them
+S=$IOS/jobsrc
+rm -rf "$S"; mkdir -p "$S"
+ln -s "$IOS/rootfs" "$S/rootfs"
+ln -s "$IOS/cryptex/os" "$S/cryptex"
+ln -s "$IOS/cryptex/app" "$S/cryptex-app"
+
+J=$IOS/jobs26
+rm -rf "$J"
+mkdir -p "$J"
+cp "$US/launchd/demo.plist" "$J/"
+# iOS 26's launchd, on a normal boot, refuses to start a job whose program is not a platform binary
+# ("unexpected exec of non-platform binary: /hakios/sbin/init"); the kernel's AMFI stand-in takes a
+# signature marked ad hoc (CodeDirectory flag CS_ADHOC) for one. Our programs are either unsigned or
+# signed by ldid -S, which leaves the flags 0: every Mach-O here is signed again with -Cadhoc, keeping the
+# entitlements it has.
+ENT=$(mktemp)
+python3 - "$T" <<'PY' | while read -r f; do
+import os, struct, sys
+for d, _, names in os.walk(sys.argv[1]):
+    for n in names:
+        p = os.path.join(d, n)
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        with open(p, 'rb') as f:
+            h = f.read(4)
+        if len(h) == 4 and struct.unpack('<I', h)[0] == 0xfeedfacf:
+            print(p)
+PY
+	"$LDID" -e "$f" > "$ENT" 2>/dev/null || : > "$ENT"
+	if [ -s "$ENT" ]; then "$LDID" -Cadhoc -S"$ENT" "$f"; else "$LDID" -Cadhoc -S "$f"; fi
+	echo "  signed ad hoc: ${f#$T/}"
+done
+rm -f "$ENT"
+# The audio server (audiomxd, Darwin 26's) with its output device above: volume, the slider in Control Center and the
+# sound of a timer depend on it. bluetoothd stays enabled: without it audiomxd asks for com.apple.bluetooth.xpc
+# thousands of times a second.
+# shellcheck disable=SC2086  # (JOBS is a list of labels)
+# locationd is allowed out of mkjobs.py's DENY: without its job Location Services never start (the toggle in
+# Settings does nothing, no app gets a position), and mkimage26 only puts /usr/libexec/locationd (40 MB) in the
+# image when a job names it. Its Mach services stay on demand (--rest), so it runs only when an app asks.
+(cd "$US" && ALLOW="audio bluetooth locationd nfcd ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
+for job in "$J"/*audiomxd* "$J"/*bluetoothd*; do
+	if [ -e "$job" ]; then echo "  job $(basename "$job")"; fi
+done
+# backboardd's job keeps com.apple.libEDR.Notification: libhakios.dylib starts libEDR's server inside backboardd
+# (inject.c edr_server_start), as CoreBrightness does on an iPhone and cannot here (it has no display to run).
+# Taken out of the job before that server existed: launchd kept the port, queued every request, and CoreAnimation
+# waited out libEDR's timeout (about 40 s) holding the lock its display thread needs. Out of the job with no server,
+# CoreAnimation asked libEDR for a client again each time it wanted the display's EDR state, 44 times a second.
+# Jobs that cost the phone more than they give it: ScreenTimeAgent (Screen Time) keeps a core busy all the
+# time on Darwin 27 here (ustacks=top: ~90 % of a core, touched or not) while the window server draws in
+# software. Without the job its Mach services are unknown and their clients fail at once.
+# (PerfPowerServices was one of these until 2026-12-22: Settings > Battery waits for it.)
+# (airplayd stays: it died as it started for want of its audio plug-in, AirPlayHalogen.driver, which the system
+# image now has (select-system.py AUDIO); without the job audiomxd looked its service up in a loop, a core and a
+# half of audiomxd and launchd busy for nothing whenever anything looked for AirPlay routes.)
+for job in com.apple.ScreenTimeAgent; do
+	rm -f "$J/$job.plist" && echo "  no job $job"
+done
+# The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
+# and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
+#
+# MIGRATION_FROM=BUILD writes that build instead, which makes the system think it has just been updated
+# FROM it and run the migration once. That is not a cosmetic difference: the account types this phone has
+# none of -- ZACCOUNTTYPE is empty on every boot, so no client is ever authorized for the iTunes type, so
+# AMS has no account, so the App Store never leaves its first launch phase -- are made by accountsd's own
+# ACDDatabaseInitializer, and nothing ever asks it for them here (measured: its
+# updateDefaultContentIfNecessary: is never entered). A migration is what asks.
+python3 - "$T/var/mobile/Library/Preferences/com.apple.migration.plist" "$IOS/rootfs/System/Library/CoreServices/SystemVersion.plist" "${MIGRATION_FROM:-}" <<'PY'
+import plistlib, sys
+build = plistlib.load(open(sys.argv[2], 'rb'))['ProductBuildVersion']
+last = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else build
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump({'LastSystemVersion': last, 'DMLastMigrationResults': {'success': True, 'buildVersion': last}}, f,
+                  fmt=plistlib.FMT_BINARY)
+PY
+# Messages' banners: IMDPersistence posts no notification for a message while it believes a migration is under way,
+# which it decides by kIMDPersistenceLastBuild in com.apple.imdsmsrecordstore against this build. Messages' own
+# migration plug-in writes it after an install or an update, and none runs here, so this image's build is written
+# for it. The domain is read for the current host: mobile's Preferences, and ByHost under the empty host id Darwin 26
+# gives (as com.apple.migration is in userland/userland/build.sh), both written. After the idea of the OnePlus Nord 2
+# port's 0277y (frxncyyy/ios-denniz), which found the check on its phone; not yet seen on ours.
+python3 - "$T/var/mobile/Library/Preferences" "$IOS/rootfs/System/Library/CoreServices/SystemVersion.plist" <<'PY'
+import os, plistlib, sys
+build = plistlib.load(open(sys.argv[2], 'rb'))['ProductBuildVersion']
+os.makedirs(os.path.join(sys.argv[1], 'ByHost'), exist_ok=True)
+for name in ('com.apple.imdsmsrecordstore.plist', 'ByHost/com.apple.imdsmsrecordstore..plist'):
+    with open(os.path.join(sys.argv[1], name), 'wb') as f:
+        plistlib.dump({'kIMDPersistenceLastBuild': build}, f, fmt=plistlib.FMT_BINARY)
+print('root26-darwin.sh: Messages told its last build is ' + build)
+PY
+# (the walk that fills var.skel was earlier in this script: listed by hand)
+for name in com.apple.imdsmsrecordstore.plist ByHost/com.apple.imdsmsrecordstore..plist; do
+	rel=mobile/Library/Preferences/$name
+	printf 'f\t600\t501\t501\t/private/var/%s\t/var/%s\n' "$rel" "$rel"
+done >> "$T/etc/var.skel"
+# APPSTORED_NO_MIGRATION=1: appstored says "[Migrate] [Daemon] Migrations needed" at every launch and
+# then "Attempting to load bag"; two of its own Swift jobs then deadlock on one of its own unfair locks
+# (measured: two threads in __os_unfair_lock_lock_slow whose frames land inside appstored itself), and
+# the App Store's requests to it are cancelled one after another. Its own binary holds the other
+# branch -- "[Daemon] No migration required for build: %{public}@" -- and what it compares against is
+# LastOSBuildVersion in its preferences. Writing this build there is what takes that branch.
+if [ -n "${APPSTORED_NO_MIGRATION:-}" ]; then
+	python3 - "$T/var/mobile/Library/Preferences/com.apple.appstored.plist" \
+	    "$IOS/rootfs/System/Library/CoreServices/SystemVersion.plist" <<'APPSTORED_PY'
+import plistlib, sys
+build = plistlib.load(open(sys.argv[2], 'rb'))['ProductBuildVersion']
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump({'LastOSBuildVersion': build}, f, fmt=plistlib.FMT_BINARY)
+print('root26-darwin.sh: appstored is told it has already migrated for build ' + build)
+APPSTORED_PY
+	# the walk that fills var.skel happens earlier in this script, so this one is listed by hand
+	printf 'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.appstored.plist\t/var/mobile/Library/Preferences/com.apple.appstored.plist\n' >> $T/etc/var.skel
+fi
+
+# The persona manifest. usermanagerd reads /private/var/keybags/persona.kb as it starts and aborts without
+# it ("Daemon failed to load persona manifest."), and every daemon that asks it for the user's personas
+# waits (runningboardd, so backboardd and SpringBoard). On an iPhone the file is left by the restore; this
+# /private/var is new every boot. An empty manifest of the version Darwin 26 writes (1: a dictionary with
+# UsePersonaManifestVersion, UsePersonaGenerationID and UserPersonaDictionary) has usermanagerd take its
+# own way for a user without personas: "creating new set of default personas", in the kernel as well.
+mkdir -p $T/var/keybags
+python3 - "$T/var/keybags/persona.kb" <<'PY'
+import plistlib, sys
+manifest = {'UsePersonaManifestVersion': 1, 'UsePersonaGenerationID': 1, 'UserPersonaDictionary': {}}
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump(manifest, f, fmt=plistlib.FMT_BINARY)
+PY
+printf 'd\t700\t0\t0\t/private/var/keybags\nf\t600\t0\t0\t/private/var/keybags/persona.kb\t/var/keybags/persona.kb\n' >> $T/etc/var.skel
+# Feature flags (/Library/Preferences/FeatureFlags is /private/var/preferences/FeatureFlags; Domain/NAME.plist,
+# {feature: {Enabled: bool}}). MobileTimerFlags/core_data, on Darwin 26: off. With it, mobiletimerd keeps alarms
+# and timers in a Core Data store that never finishes loading here, and answers every request "System isn't
+# ready..." -- the Clock's start button and Control Center's timer do nothing. Off, it keeps them in its
+# defaults, as before. On Darwin 27: on. There the timers have no other store: with core_data off
+# -[MTTimerStorage coreDataReady] is always false, every request fails with MTTimerStorage error 4 and
+# nothing is kept; on, the store loads (seen with 24B119: a 10-second timer ran and fired).
+mkdir -p $T/var/preferences/FeatureFlags/Domain
+python3 - "$T/var/preferences/FeatureFlags/Domain" "$IOS/rootfs/System/Library/CoreServices/SystemVersion.plist" <<'PY'
+import plistlib, sys
+# (a version that cannot be read stops the build: taken for 26, Darwin 27's timers would have no store)
+try:
+    with open(sys.argv[2], 'rb') as f:
+        major = int(plistlib.load(f)['ProductVersion'].split('.')[0])
+except (OSError, KeyError, ValueError, plistlib.InvalidFileException) as e:
+    raise SystemExit(f'root26-darwin.sh: the system version is not in {sys.argv[2]}: {e}')
+flags = {'MobileTimerFlags': {'core_data': {'Enabled': major >= 27}}}
+for domain, features in flags.items():
+    with open(f'{sys.argv[1]}/{domain}.plist', 'wb') as f:
+        plistlib.dump(features, f)
+PY
+printf 'd\t755\t0\t0\t/private/var/preferences/FeatureFlags\nd\t755\t0\t0\t/private/var/preferences/FeatureFlags/Domain\n' >> $T/etc/var.skel
+for f in $T/var/preferences/FeatureFlags/Domain/*.plist; do
+	printf 'f\t644\t0\t0\t/private/var/preferences/FeatureFlags/Domain/%s\t/var/preferences/FeatureFlags/Domain/%s\n' \
+		"${f##*/}" "${f##*/}" >> $T/etc/var.skel
+done
+# PosterBoard: a first wallpaper that draws without Metal, the collections poster (src: components/wallpaper/inject_poster.c)
+echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
+# CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
+echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
+# BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):
+# answered by the kernel's kern.hakios.bt_state (src: darwin/userland/inject_bluetool.c)
+echo "/hakios/lib/libhakios-bluetool.dylib BlueTool" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-bluetoothd.dylib bluetoothd" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-battery.dylib powerd Preferences batteryintelligenced" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-powerlog.dylib PerfPowerServices PerfPowerServicesExtended" >> $T/etc/inject.conf
+# SpringBoard: display mode changes that complete, there being no display driver to say so (src:
+# components/brightness/inject_backlight.c)
+echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
+# The brightness slider (Control Center in SpringBoard, Settings) and Auto-Brightness, to the kernel's
+# hw.backlight; backboardd for CoreBrightness's own side (src: components/brightness/inject_brightness.c). It does
+# nothing where the kernel has no backlight (boot-arg backlight=0).
+echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
+# cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
+# components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
+echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
+# Camera.app: its preview's picture given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
+echo "/hakios/lib/libhakios-camapp.dylib Camera" >> $T/etc/inject.conf
+# locationd: its Mescal signer refused before it asks fairplayd, which never answers here and would hold one of
+# locationd's silos, and every client behind it, for good (src: components/location/inject_locationd.c)
+echo "/hakios/lib/liblocationd-silo.dylib locationd" >> $T/etc/inject.conf
+# gpsd, the GNSS daemon locationd's GPS provider talks to: our GNSS device in place of libolaf, whose receiver is
+# on the iPhone 11 baseband's PCIe and is not here (src: components/location/gnss_device.cpp). Without it gpsd's PCIe
+# open fails, its queue watchdog ends it after ~70 s and launchd restarts it, for ever.
+echo "/hakios/lib/libhakios-gnss.dylib gpsd" >> $T/etc/inject.conf
+# nfcd: its driver library done with this phone's NFC controller (src: components/nfc/inject_nfcd.c)
+echo "/hakios/lib/libhakios-nfc.dylib nfcd" >> $T/etc/inject.conf
+# locationd itself (src: components/location/inject_locationd_gnss.c): without it, it dies on clients that are gone before
+# their registration, talks to gpsd in a protocol gpsd does not serve, and blocks every client behind its
+# harvest controller's send to fairplayd, which exits as soon as it starts here.
+echo "/hakios/lib/libhakios-locationd.dylib locationd" >> $T/etc/inject.conf
+# Weather and the programs of its bundle that link WeatherCore (and the two others that do): the state Weather
+# saves written in the order it is read, so it reads back at launch (darwin/userland/inject_weather.c; WeatherCore's
+# part in every one of them, Weather's own only in Weather)
+echo "/hakios/lib/libhakios-weather.dylib Weather WeatherWidget WeatherIntents WeatherAppIntents WeatherDiagnosticExtension WeatherPoster Fitness" >> $T/etc/inject.conf
+# imagent: RCS.imservice not loaded (no CommCenter, no SIM: it spun and drained ~1 A; src: darwin/userland/inject_imagent.c)
+echo "/hakios/lib/libhakios-imagent.dylib imagent" >> $T/etc/inject.conf
+# HEIC pictures written as PNG, in every application and what draws icons, widgets, posters and photos (src:
+# darwin/userland/inject_heic.c)
+echo "/hakios/lib/libhakios-heic.dylib @apps SpringBoard PosterBoard chronod iconservicesagent photoanalysisd assetsd photolibraryd" >> $T/etc/inject.conf
+# fairplayd.H2 leaves at once here and its callers waited for ever, lockdownd before it served its first request (PC pairing,
+# photos): it answers every call with an error (src: components/apple-id/first-generation/inject_fairplay.c)
+echo "/hakios/lib/libhakios-fairplay.dylib fairplayd.H2" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-video.dylib videocodecd mediaplaybackd cameracaptured" >> $T/etc/inject.conf
+# Safari's media process: no AV1 for streaming sites (src: components/video/inject_webkit_av1.m)
+echo "/hakios/lib/libhakios-webav1.dylib com.apple.WebKit.GPU" >> $T/etc/inject.conf
+# The App Store's request signature (SAP, "Mescal") from sapd on the phone (tools/sapd, started by rc.jobs from /private/var/hakios;
+# without it these programs sign on the device as before, which fails here), in every daemon that links AppleMediaServices and
+# in the applications that sign. Not locationd: the library's constructor deadlocks its start. The library does nothing where
+# Apple's signing classes are not there. libhakios-store: account types and icons, by the switches in /var/hakios-store.conf.
+echo "/hakios/lib/libhakios-store.dylib accountsd jetpackassetd" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-mescal.dylib amsaccountsd accountsd appstored itunesstored itunescloudd storekitd storekitagent gamed musicd videosubscriptionsd bookassetd bookdatastored promotedcontentd sportsd watchlistd attributionkitd appinstallationmetricsd managedappdistributiond askpermissiond mediasetupd appconduitd appmanagedfeaturesd companiond demod momentsd networkserviceproxy AppStore MobileStore Music Books News Podcasts Weather WeatherWidget com.apple.weatherkit.authservice" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-mad.dylib mobileactivationd" >> $T/etc/inject.conf
+printf 'HAKIOS_MAKE_TYPES=1\nHAKIOS_NO_APPSSO=1\nHAKIOS_FIX_ICONS=1\n' > $T/var/hakios-store.conf
+printf 'f\t644\t0\t0\t/private/var/hakios-store.conf\t/var/hakios-store.conf\n' >> $T/etc/var.skel
+# The kernel matches executable names, not the build template's @apps token.
+python3 - "$T/etc/inject.conf" "$IOS/rootfs" <<'PY'
+import pathlib, plistlib, sys
+conf, root = map(pathlib.Path, sys.argv[1:])
+names = set()
+for base in ('Applications', 'private/var/staged_system_apps'):
+    for info in (root / base).glob('*.app/Info.plist'):
+        with info.open('rb') as f:
+            info = plistlib.load(f)
+            name = info.get('CFBundleExecutable') if 'hidden' not in info.get('SBAppTags', []) else None
+        if name and ' ' not in name:        # (names are separated by blanks in kern.exec_inject)
+            names.add(name)
+# (none found is a root file system that is not there: an image without the status bar in any application)
+if not names:
+    raise SystemExit(f'root26-darwin.sh: no applications in {root}/Applications: @apps would name none')
+lines = []
+for line in conf.read_text().splitlines():
+    words = line.split()
+    if '@apps' in words:
+        words = [word for word in words if word != '@apps'] + sorted(names)
+    lines.append(' '.join(words))
+text = '\n'.join(lines) + '\n'
+if len(text.encode()) >= 4096:
+    raise SystemExit('inject.conf exceeds kern.exec_inject capacity')
+conf.write_text(text)
+PY
+# SETTINGS_NUDE=1: Preferences gets none of our injected libraries, to tell a white Settings screen that is
+# our doing from one that is the system's. Done after @apps is expanded, so it strips the explicit name too.
+if [ -n "${SETTINGS_NUDE:-}" ]; then
+	sed_inplace 's/ Preferences\b//g' "$T/etc/inject.conf"
+	sed_inplace '/\.dylib[[:space:]]*$/d' "$T/etc/inject.conf"
+	echo "root26-darwin.sh: Preferences gets none of our libraries (SETTINGS_NUDE)"
+fi
+# chronod's CoreDuet store cannot create its missing parent directories in the fresh RAM /var.
+printf 'd\t755\t501\t501\t/private/var/mobile/Library/CoreDuet\nd\t755\t501\t501\t/private/var/mobile/Library/CoreDuet/Knowledge\n' >> $T/etc/var.skel
+# CONSOLE_LOG="NAME ...": these programs get libhakios-console.dylib (standard error on the console; with
+# boot-arg exec_env=NAME,...:OS_ACTIVITY_DT_MODE=1 their os_log as well)
+if [ -n "${CONSOLE_LOG:-}" ]; then
+	echo "/hakios/lib/libhakios-console.dylib $CONSOLE_LOG" >> $T/etc/inject.conf
+fi
+# PRIVATE_LOG=1: os_log's private arguments shown (com.apple.system.logging's Enable-Private-Data): what "<private>" hides,
+# for a diagnostic image only
+if [ -n "${PRIVATE_LOG:-}" ]; then
+	mkdir -p $T/var/preferences/Logging
+	python3 - "$T/var/preferences/Logging/com.apple.system.logging.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump({'Enable-Private-Data': True}, f)
+PY
+	printf 'f\t644\t0\t0\t/private/var/preferences/Logging/com.apple.system.logging.plist\t/var/preferences/Logging/com.apple.system.logging.plist\n' >> $T/etc/var.skel
+fi
+# LOGGING_DEBUG="SUBSYSTEM ...": os_log of those subsystems at every level, Debug included (on the console
+# with boot-arg exec_env=NAME:OS_ACTIVITY_DT_MODE=1); /Library/Preferences is /private/var/preferences
+for subsystem in ${LOGGING_DEBUG:-}; do
+	mkdir -p $T/var/preferences/Logging/Subsystems
+	python3 - "$T/var/preferences/Logging/Subsystems/$subsystem.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump({'DEFAULT-OPTIONS': {'Level': {'Enable': 'Debug', 'Persist': 'Debug'}}}, f)
+PY
+	printf 'f\t644\t0\t0\t/private/var/preferences/Logging/Subsystems/%s.plist\t/var/preferences/Logging/Subsystems/%s.plist\n' \
+		"$subsystem" "$subsystem" >> $T/etc/var.skel
+done
+cp "$OBJ/zusb_sh" "$OBJ/ptp_responder" "$OBJ/tweakset" "$T/bin/"
+chmod +x "$T/bin/zusb_sh" "$T/bin/ptp_responder" "$T/bin/tweakset"
+# What our first process runs at each boot (init.c run_command: no shell, a line is words, ">> FILE" and a last "&").
+#   tweakset       which programs get the tweak loader        dropbear       SSH, over USB (usbmux) and on Wi-Fi
+#   var_store      /private/var saved (without var_apfs=1)     lastlog        how the last boot ended
+#   prep.sh        the package manager's prefix, if installed  xtra_fetch     predicted orbits for a modem's receiver
+#   hgnss          the satellite receiver                      zusb_sh, ptp_responder   USB console, photos over USB
+#   sapd           the App Store's signer, if installed (tools/store.sh; its log goes nowhere: it slowed the phone)
+# RC_JOBS=FILE: that file instead
+if [ -n "${RC_JOBS:-}" ]; then
+	cp "$RC_JOBS" "$T/etc/rc.jobs"
+else
+cat > "$T/etc/rc.jobs" <<'EOF'
+/hakios/bin/tweakset
+/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &
+/hakios/bin/var_store watch &
+/hakios/bin/lastlog &
+/var/jb/bin/sh /var/jb/prep.sh &
+/hakios/bin/xtra_fetch >> /var/xtra.log &
+/hakios/bin/hgnss run >> /var/hgnss.log &
+/hakios/bin/zusb_sh &
+/hakios/bin/ptp_responder &
+/private/var/hakios/sapd >> /dev/null &
+/hakios/bin/net_test wifi
+EOF
+fi
+# The image is what somebody would be handed to run this on a second phone, and two of the things put in it
+# are not theirs: this phone's sensor calibration, and this machine's ssh keys. One small file each in
+# an image of megabytes: said here, and the image is then readable by its owner alone.
+secrets=
+[ -f "$T/fw/usf.bin" ] && secrets="$secrets fw/usf.bin (the calibration of your phone's sensors)"
+[ -f "$T/etc/ssh/dropbear_ed25519_host_key" ] && secrets="$secrets /etc/ssh/dropbear_ed25519_host_key (a private key)"
+(
+	if [ -n "$secrets" ]; then umask 077; fi
+	python3 "$IOS_REPO/tools/apfs/mkapfs.py" -z "${PLAIN[@]}" -o "$IOS/root26-darwin.apfs" hakios="$T" | tail -1
+)
+if [ -n "$secrets" ]; then
+	chmod 600 "$IOS/root26-darwin.apfs"
+	echo "root26-darwin.sh: this image carries:$secrets"
+	echo "root26-darwin.sh: do not pass it on as it is; SHARE=1 builds the same image without them."
+fi
+ls -la "$IOS/root26-darwin.apfs"
+
+# The RAM part of a boot whose system image is on the phone's flash (boot-arg root_apfs=DEV): the kernel's first
+# root, the resident RAM disk md0 -- stage0 as /sbin/launchd, which mounts this small image on /hakios, and the
+# mount points it and init use. init gives it up for the system image on the flash (init/init.c,
+# flash_root), and it stays under that one's /private/preboot.
+F=$IOS/flashboot-tree
+rm -rf "$F"
+mkdir -p "$F/sbin" "$F/hakios" "$F/dev" "$F/flash"
+cp "$OBJ/stage0" "$F/sbin/launchd"
+python3 "$IOS_REPO/tools/apfs/mkapfs.py" -o "$IOS/flashboot.apfs" Boot="$F" | tail -1
+# (said again last: the warning above scrolls by in the middle of the build, and an image without the GPU's firmware
+# boots to the software renderer, a run's worth of measurements of nothing)
+if [ ${#PLAIN[@]} = 0 ]; then
+	echo "root26-darwin.sh: NO FIRMWARE in this image (tools/firmware.sh): no GPU, no Wi-Fi" >&2
+fi

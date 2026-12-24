@@ -1,0 +1,31 @@
+## @file
+#  ArmPlatformLib for the Pixel 8 (shiba): memory map, boot core, MP core info PPI.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = ShibaPlatformLib
+  FILE_GUID                      = 5d1b6c0e-3a0a-4f1e-9a52-8b5f3c1e7a02
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = ArmPlatformLib
+
+[Sources]
+  ShibaPlatformLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  ArmPlatformPkg/ArmPlatformPkg.dec
+  ShibaPkg/ShibaPkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  MemoryAllocationLib
+
+[Ppis]
+  gArmMpCoreInfoPpiGuid

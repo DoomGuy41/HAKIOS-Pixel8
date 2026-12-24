@@ -1,0 +1,36 @@
+## @file
+#  GOP over ABL's framebuffer, with DECON0 switched to the panel's TE trigger.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = ShibaDisplayDxe
+  FILE_GUID                      = 5d1b6c0e-3a0a-4f1e-9a52-8b5f3c1e7a10
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = ShibaDisplayDxeEntry
+
+[Sources]
+  ShibaDisplayDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ShibaPkg/ShibaPkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  FrameBufferBltLib
+  IoLib
+  MemoryAllocationLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid    ## PRODUCES
+  gEfiDevicePathProtocolGuid        ## PRODUCES
+
+[Depex]
+  TRUE

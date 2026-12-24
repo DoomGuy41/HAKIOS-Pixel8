@@ -1,0 +1,1260 @@
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -265,6 +265,22 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 
+ 		break;
+ 
++	case 6:
++	case 7:
++	case 8:
++		/*
++		 * (hakios) Not in the open source: what os_workgroup_interval_start(), _update() and
++		 * _finish() of Darwin send, for the performance controller, which is not here either.
++		 * CoreAudio does it in every I/O cycle and logs an error each time it is refused: fifty
++		 * lines a second from the audio server's real-time thread. For its threads, and only
++		 * for them, there is nothing to do and nothing wrong. (The window server asks for its
++		 * frames too, and is used to the refusal.)
++		 */
++		if (kern_work_interval_type_of_thread(current_thread()) == WORK_INTERVAL_TYPE_COREAUDIO) {
++			return 0;
++		}
++		return ENOTSUP;
++
+ 	default:
+ 		return ENOTSUP;
+ 	}
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -1623,6 +1623,16 @@ OSKext::driverkitEnabled(void)
+ bool
+ OSKext::iokitDaemonAvailable(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/*
++	 * hakios: no kext and no dext is ever loaded here, and iOS 27 has no kernelmanagerd: nothing would ever say
++	 * the IOKit daemon has launched (iokitDaemonLaunched), and the busy count IOKit's start adds for it
++	 * would keep the registry busy for good. iOS's configd waits for the registry to be quiet before it makes
++	 * the network's default configuration, and Wi-Fi had no service: no address from it, no internet for
++	 * Safari. As xnu-8796 had it for a restore environment: no daemon.
++	 */
++	return false;
++#endif
+ #if XNU_TARGET_OS_XR || XNU_TARGET_OS_BRIDGE
+ 	int notused;
+ 	if (PE_parse_boot_argn("-restore", &notused, sizeof(notused))) {
+@@ -15715,7 +15725,11 @@ OSKext::foreachKextInBacktrace(
+ 		IOLockLock(sKextSummariesLock);
+ 	}
+ 
+-	for (uint32_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	/*
++	 * hakios: no kext is ever loaded here, so there are no summaries at all, and trap telemetry's backtraces
++	 * (telemetry_backtrace_add_kexts, after a daemon's brk) found a NULL here: a kernel data abort.
++	 */
++	for (uint32_t i = 0; gLoadedKextSummaries != NULL && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary * summary;
+ 
+ 		summary = gLoadedKextSummaries->summaries + i;
+diff --git a/osfmk/corpses/corpse.c b/osfmk/corpses/corpse.c
+--- a/osfmk/corpses/corpse.c
++++ b/osfmk/corpses/corpse.c
+@@ -212,6 +212,7 @@ total_corpses_count(void)
+ }
+ 
+ extern int proc_pid(struct proc *);
++extern void hakios_crash_say(const char *what, uint64_t value);  /* proc_info.c: the stack, in the kernel log */
+ 
+ /*
+  * Routine: task_crashinfo_get_ref()
+@@ -248,6 +249,7 @@ task_crashinfo_get_ref(corpse_flags_t kcd_u_flags)
+ 		    memory_order_relaxed)) {
+ 			os_log(OS_LOG_DEFAULT, "%s[%d] Corpse allowed %d of %d\n",
+ 			    proc_best_name(p), proc_pid(p), newgate.corpses, total_corpses_allowed);
++			hakios_crash_say("crash", 0);
+ 			return KERN_SUCCESS;
+ 		}
+ 	}
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -449,12 +449,75 @@ ipc_kmsg_get_thread_group(ipc_kmsg_t kmsg)
+ 
+ #pragma mark ipc_kmsg signing
+ 
++/* hakios: what each kmsg looked like when it was signed, to compare against on a mismatch */
++struct hk_sign_rec {
++	ipc_kmsg_t      kmsg;
++	void           *trailer;
++	uint32_t        sig;
++	uint8_t         base[sizeof(mach_msg_base_t)];
++	uint8_t         tr[MAX_TRAILER_SIZE];
++};
++#define HK_SIGN_RING 64
++static struct hk_sign_rec hk_sign_ring[HK_SIGN_RING];
++static uint32_t hk_sign_next;
++extern void loader_log_line(const char *line);
++static uint32_t __ipc_kmsg_sign(ipc_kmsg_t kmsg, mach_msg_max_trailer_t *trailer, mach_msg_size_t *dsc_count);
++
++static void
++hk_sign_record(ipc_kmsg_t kmsg, mach_msg_max_trailer_t *trailer, uint32_t sig)
++{
++	struct hk_sign_rec *r = &hk_sign_ring[os_atomic_inc_orig(&hk_sign_next, relaxed) % HK_SIGN_RING];
++
++	r->kmsg = kmsg;
++	r->trailer = trailer;
++	r->sig = sig;
++	memcpy(r->base, ikm_header(kmsg), sizeof(r->base));
++	memcpy(r->tr, trailer, sizeof(r->tr));
++}
++
++static void
++hk_sign_explain(ipc_kmsg_t kmsg, uint32_t sig)
++{
++	char line[200];
++	mach_msg_max_trailer_t *trailer = ipc_kmsg_get_trailer(kmsg);
++	const uint8_t *now_base = (const uint8_t *)ikm_header(kmsg), *now_tr = (const uint8_t *)trailer;
++	uint32_t again1 = __ipc_kmsg_sign(kmsg, trailer, NULL);
++	uint32_t again2 = __ipc_kmsg_sign(kmsg, trailer, NULL);
++
++	snprintf(line, sizeof(line), "hakios kmsg: kmsg=%p sig now=0x%08x again=0x%08x/0x%08x stored=0x%08x trailer=%p\n",
++	    kmsg, sig, again1, again2, kmsg->ikm_signature, trailer);
++	loader_log_line(line);
++	for (int i = HK_SIGN_RING - 1; i >= 0; i--) {
++		struct hk_sign_rec *r = &hk_sign_ring[(hk_sign_next + (uint32_t)i) % HK_SIGN_RING];
++		if (r->kmsg != kmsg) {
++			continue;
++		}
++		snprintf(line, sizeof(line), "hakios kmsg: signed with sig=0x%08x trailer=%p\n", r->sig, r->trailer);
++		loader_log_line(line);
++		for (size_t j = 0; j < sizeof(r->base); j++) {
++			if (r->base[j] != now_base[j]) {
++				snprintf(line, sizeof(line), "hakios kmsg: base[%zu] 0x%02x -> 0x%02x\n", j, r->base[j], now_base[j]);
++				loader_log_line(line);
++			}
++		}
++		for (size_t j = 0; j < sizeof(r->tr); j++) {
++			if (r->tr[j] != now_tr[j]) {
++				snprintf(line, sizeof(line), "hakios kmsg: trailer[%zu] 0x%02x -> 0x%02x\n", j, r->tr[j], now_tr[j]);
++				loader_log_line(line);
++			}
++		}
++		return;
++	}
++	loader_log_line("hakios kmsg: no signing record for this kmsg\n");
++}
++
+ __abortlike
+ static void
+ __ikm_signature_check_panic(ipc_kmsg_t kmsg, uint32_t sig)
+ {
+ 	mach_msg_header_t *hdr = ikm_header(kmsg);
+ 
++	hk_sign_explain(kmsg, sig);
+ 	panic("IPC kmsg header signature mismatch: "
+ 	    "kmsg=%p, hdr=%p, id=%d, sig=0x%08x (expected 0x%08x)",
+ 	    kmsg, hdr, hdr->msgh_id, sig, kmsg->ikm_signature);
+@@ -516,6 +579,7 @@ static void
+ ipc_kmsg_sign(ipc_kmsg_t kmsg, mach_msg_max_trailer_t *trailer)
+ {
+ 	kmsg->ikm_signature = __ipc_kmsg_sign(kmsg, trailer, NULL);
++	hk_sign_record(kmsg, trailer, kmsg->ikm_signature);
+ }
+ 
+ /*
+diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
+--- a/osfmk/ipc/ipc_policy.c
++++ b/osfmk/ipc/ipc_policy.c
+@@ -50,6 +50,7 @@
+ #include <kdp/kdp_dyld.h> /* dyld_all_image_infos structures */
+ 
+ #include <ipc/ipc_policy.h>
++#include <pexpert/pexpert.h>
+ #include <ipc/ipc_service_port.h>
+ #include <ipc/port.h>
+ 
+@@ -2031,6 +2032,28 @@ ipc_sec_policy_configs_validate(void)
+ STARTUP(TUNABLES, STARTUP_RANK_LAST, ipc_sec_policy_configs_validate);
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++/*
++ * hakios: boot-arg ipc_legacy=1 switches the enforced IPC security policies off, so that an older
++ * Darwin user space (one that predates them, e.g. Darwin 16's launchd and its OOL port arrays) can be run
++ * on this kernel to test the platform. Off by default; the Darwin 26 user space does not need it.
++ */
++__startup_func
++static void
++hakios_ipc_legacy(void)
++{
++	uint32_t legacy = 0;
++
++	if (!PE_parse_boot_argn("ipc_legacy", &legacy, sizeof(legacy)) || legacy == 0) {
++		return;
++	}
++	for (uint32_t i = IPC_SEC_POLICY_NONE + 1; i < IPC_SEC_POLICY_UNKNOWN; i++) {
++		if (ipc_sec_policy_array[i].enforcement_mode == IPC_SEC_POLICY_MODE_ENFORCEMENT) {
++			ipc_sec_policy_array[i].enforcement_mode = IPC_SEC_POLICY_MODE_DISABLED;
++		}
++	}
++}
++STARTUP(TUNABLES, STARTUP_RANK_FIRST, hakios_ipc_legacy);
++
+ ipc_sec_policy_config_t*
+ ipc_sec_policy_config_get(ipc_sec_policy_t p)
+ {
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -200,9 +200,9 @@ struct ipc_port {
+ 	uint32_t                        ip_made_pid;    /* for debugging */
+ #endif  /* MACH_ASSERT */
+ };
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ xnu_static_assert_struct_size(struct ipc_port, 160);
+-#else /* DEVELOPMENT || DEBUG */
++#else /* MACH_ASSERT */
+ xnu_static_assert_struct_size(struct ipc_port, 144);
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
+--- a/osfmk/ipc/mach_port.c
++++ b/osfmk/ipc/mach_port.c
+@@ -2970,10 +2970,6 @@ mach_port_is_connection_for_service(
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
+-	if (!mach_msg_filter_at_least(MACH_MSG_FILTER_CALLBACKS_VERSION_1)) {
+-		return KERN_NOT_SUPPORTED;
+-	}
+-
+ 	ret = ipc_port_translate_receive(space, service_port_name, &service_port);
+ 	if (ret) {
+ 		return ret;
+@@ -2985,6 +2981,19 @@ mach_port_is_connection_for_service(
+ 		return KERN_INVALID_CAPABILITY;
+ 	}
+ 
++	/*
++	 * hakios: the message filter (its callbacks) is the Sandbox kext's, and there is none here. Without
++	 * it no service port carries a sandbox label, which is the "nothing to check" answer below -- give
++	 * that, not KERN_NOT_SUPPORTED: Darwin 26's libxpc asks this of every peer that checks in with a
++	 * listener, and on KERN_NOT_SUPPORTED every service dropped every client as a "bogus check-in"
++	 * (cfprefsd, usermanagerd, containermanagerd ... nothing could talk to anything).
++	 */
++	if (!mach_msg_filter_at_least(MACH_MSG_FILTER_CALLBACKS_VERSION_1)) {
++		ip_mq_unlock_label_put(service_port, &label);
++		*filter_policy_id = 0;
++		return KERN_SUCCESS;
++	}
++
+ 	/* Port is locked and active */
+ 	service_port_sblabel = label.iol_service->ispl_sblabel;
+ 	if (service_port_sblabel) {
+diff --git a/osfmk/kern/bsd_kern.c b/osfmk/kern/bsd_kern.c
+--- a/osfmk/kern/bsd_kern.c
++++ b/osfmk/kern/bsd_kern.c
+@@ -1519,3 +1519,62 @@ kern_return_for_errno(int bsd_errno)
+ 		return KERN_FAILURE;
+ 	}
+ }
++
++#if defined(__arm64__)
++#include <ptrauth.h>
++#include <kern/recount.h>
++/*
++ * hakios: every thread of TASK, one line each to the kernel log: its state, what it waits on and its kernel
++ * stack (return addresses, unslid), for a thread stuck in the kernel with nobody to ask (sysctl kern.hakios.kstack,
++ * UNINT_ONLY 1: only the threads in an uninterruptible wait, 2: every waiting thread that has a kernel stack;
++ * bsd/dev/board/cputop.c). Frames are followed only inside the thread's own kernel stack, which is wired.
++ */
++void hakios_kstack_task(task_t task, int unint_only, const char *who);
++void
++hakios_kstack_task(task_t task, int unint_only, const char *who)
++{
++	thread_t th;
++	bool named = false;
++
++	task_lock(task);
++	queue_iterate(&task->threads, th, thread_t, task_threads) {
++		char line[400];
++		if (unint_only == 1 && (th->state & (TH_WAIT | TH_UNINT)) != (TH_WAIT | TH_UNINT)) {
++			continue;
++		}
++		if (unint_only == 2 && ((th->state & TH_RUN) || th->kernel_stack == 0)) {
++			continue;
++		}
++		if (!named) {
++			printf("kstack: %s\n", who);
++			named = true;
++		}
++		uint64_t cpu_ns = 0;
++		absolutetime_to_nanoseconds(recount_thread_time_mach(th), &cpu_ns);
++		int n = snprintf(line, sizeof(line), "kstack: thread %#llx state %#x hint %d event %#lx cpu %llu ms cont %lx:",
++		    th->thread_id, th->state, th->block_hint, (unsigned long)VM_KERNEL_UNSLIDE_OR_PERM(th->wait_event),
++		    cpu_ns / 1000000, (unsigned long)VM_KERNEL_UNSLIDE((uintptr_t)ptrauth_strip((void *)th->continuation,
++		    ptrauth_key_function_pointer)));
++		const uintptr_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
++		if (!(th->state & TH_RUN) && lo != 0 && th->machine.kstackptr != NULL) {
++			arm_kernel_saved_state_t *ks = &thread_get_kernel_state(th)->machine.ss;
++			uint64_t fp = ks->fp, lr = ks->lr;
++			for (int f = 0; f < 24 && n < (int)sizeof(line) - 20; f++) {
++				n += snprintf(line + n, sizeof(line) - n, " %lx",
++				    (unsigned long)VM_KERNEL_UNSLIDE((uintptr_t)ptrauth_strip((void *)lr, ptrauth_key_return_address)));
++				if (fp < lo || fp + 16 > hi || (fp & 7) != 0) {
++					break;
++				}
++				const uint64_t *frame = (const uint64_t *)fp;
++				fp = frame[0];
++				lr = frame[1];
++				if (lr == 0) {
++					break;
++				}
++			}
++		}
++		printf("%s\n", line);
++	}
++	task_unlock(task);
++}
++#endif
+diff --git a/osfmk/kern/clock.c b/osfmk/kern/clock.c
+--- a/osfmk/kern/clock.c
++++ b/osfmk/kern/clock.c
+@@ -1102,8 +1102,19 @@ clock_initialize_calendar(void)
+ 	/*
+ 	 *	Initialize the boot time based on the platform clock.
+ 	 */
++	/*
++	 * HakiOS: the counter behind mach_continuous_time() has run since power-on, half a minute of firmware before here
++	 * (an iPhone's starts close to its kernel's). With this moment as the boot time, CLOCK_MONOTONIC (the time less the
++	 * boot time) was that much behind it, and timed, which uses both, set the time back by the difference at each boot.
++	 */
++	clock_sec_t counted;
++	clock_usec_t counted_usec;
++	absolutetime_to_microtime(mach_continuous_time(), &counted, &counted_usec);
+ 	clock_boottime = secs;
+ 	clock_boottime_usec = microsecs;
++	if (counted < secs) {
++		TIME_SUB(clock_boottime, counted, clock_boottime_usec, counted_usec, USEC_PER_SEC);
++	}
+ 	commpage_update_boottime(clock_boottime * USEC_PER_SEC + clock_boottime_usec);
+ 
+ 	nanoseconds_to_absolutetime((uint64_t)NSEC_PER_SEC, &ticks_per_sec);
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1262,10 +1262,33 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 		char buf[EARLY_PANIC_BUFLEN];
+ 		vsnprintf(buf, EARLY_PANIC_BUFLEN, panic_format_str, *panic_args);
+ 		paniclog_append_noflush("panic: %s\n", buf);
++		/* hakios: PE_kputc is not hooked yet, so send the reason to the always-available loader log. */
++		{
++			extern void loader_log_line(const char *);
++			loader_log_line("\n== EARLY PANIC: ");
++			loader_log_line(buf);
++			loader_log_line(" ==\n");
++		}
+ 		paniclog_append_noflush("Kernel panicked very early before serial init, spinning forever...\n");
+ 		panic_spin_forever();
+ 	}
+ 
++	/*
++	 * hakios: capture every panic's reason into the always-available loader log (QEMU bring-up). Only the first: a panic
++	 * whose own arguments fault would fault here again, and be told as that fault instead of what it was.
++	 */
++	if (CPUDEBUGGERCOUNT == 0) {
++		extern void loader_log_line(const char *);
++		char rbuf[256];
++		va_list ap;
++		va_copy(ap, *panic_args);
++		vsnprintf(rbuf, sizeof(rbuf), panic_format_str, ap);
++		va_end(ap);
++		loader_log_line("\n== PANIC: ");
++		loader_log_line(rbuf);
++		loader_log_line(" ==\n");
++	}
++
+ 	/* optionally call sync, to reduce lost logs on restart, avoid on recursive panic. Unsafe due to unbounded sync() duration */
+ 	if ((panic_options_mask & DEBUGGER_OPTION_SYNC_ON_PANIC_UNSAFE) && (CPUDEBUGGERCOUNT == 0)) {
+ 		sync_internal();
+@@ -1366,10 +1389,26 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 	__builtin_unreachable();
+ }
+ 
++extern void loader_return(void);
++
+ /* We rely on this symbol being visible in the debugger for triage automation */
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
++	/* hakios: hand the panic text to the loader log, so a QEMU bring-up boot shows why it stopped. */
++	{
++		extern char *debug_buf_base, *debug_buf_ptr;
++		extern void loader_log_putc(char);
++		extern void loader_log_line(const char *);
++		loader_log_line("\n== PANIC ==\n");
++		if (debug_buf_base != NULL && debug_buf_ptr > debug_buf_base) {
++			for (char *p = debug_buf_base; p < debug_buf_ptr; p++) {
++				loader_log_putc(*p);
++			}
++			loader_log_putc('\n');
++		}
++	}
++	loader_return();
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+@@ -1390,6 +1429,7 @@ panic_stackshot_release_lock(void)
+ static void
+ kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
+ {
++	loader_return();
+ 	if ((type == kPEPanicRestartCPU) && (debugger_flags & DEBUGGER_OPTION_SKIP_PANICEND_CALLOUTS)) {
+ 		PEHaltRestart(kPEPanicRestartCPUNoCallouts);
+ 	} else {
+@@ -2239,8 +2279,10 @@ kern_feature_override_init(void)
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_LAST, kern_feature_override_init);
+ 
+-#if MACH_ASSERT
++#if MACH_ASSERT || DEVELOPMENT /* (a few IOKit files switch MACH_ASSERT on for themselves) */
+ STATIC_IF_KEY_DEFINE_TRUE(mach_assert);
++#endif
++#if MACH_ASSERT
+ STATIC_IF_KEY_DEFINE_TRUE(lck_rw_debug);
+ #endif
+ 
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -739,6 +739,11 @@ check_exc_receiver_dependency(
+  *	Returns:
+  *		KERN_SUCCESS if exception is handled by any of the handlers.
+  */
++#if defined(__arm64__)
++extern void user_exception_trace(exception_type_t exception, mach_exception_data_t code,
++    mach_msg_type_number_t count, thread_t thread);
++#endif
++
+ kern_return_t
+ exception_triage_thread(
+ 	exception_type_t        exception,
+@@ -753,6 +758,11 @@ exception_triage_thread(
+ 	struct exception_action *actions;
+ 	kern_return_t   kr = KERN_FAILURE;
+ 
++#if defined(__arm64__)
++	/* bring-up aid, see osfmk/arm64/user_exception_trace.c */
++	user_exception_trace(exception, code, codeCnt, thread);
++#endif
++
+ 	assert(exception != EXC_RPC_ALERT);
+ 
+ 	/*
+@@ -879,6 +889,13 @@ maybe_unrecoverable_exception_triage(
+ 	int pid = proc_selfpid();
+ 	char *proc_name = proc_name_address(proc);
+ 	os_log_error(OS_LOG_DEFAULT, "%s: process %s[%d] hit an unrecoverable exception\n", __func__, proc_name, pid);
++	{
++		/* hakios: the trap that ends it (esr holds the BRK comment) and where, in the loader's log;
++		 * it never reaches postsig, where a crash is otherwise reported */
++		extern void hk_crash_report(const char *name, int pid, int sig);
++
++		hk_crash_report(proc_name, pid, 9 /* SIGKILL */);
++	}
+ 
+ 	exception_info_t info = {
+ 		/*
+diff --git a/osfmk/kern/processor.h b/osfmk/kern/processor.h
+--- a/osfmk/kern/processor.h
++++ b/osfmk/kern/processor.h
+@@ -477,6 +477,7 @@ struct processor {
+ #endif /* CONFIG_SCHED_SMT */
+ 	bool                    is_recommended;
+ 	bool                    current_is_bound;       /* current thread is bound to this processor */
++	bool                    hakios_wants;           /* ...and wants the fastest core (sched_prim.c, hakios_prime) */
+ 	bool                    current_is_eagerpreempt;/* current thread is TH_SFLAG_EAGERPREEMPT */
+ 	bool                    pending_nonurgent_preemption; /* RUNNING_TIMER_PREEMPT is armed */
+ 	struct thread          *active_thread;          /* thread running on processor */
+diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -160,7 +160,13 @@ recount_startup(void)
+ 	for (unsigned int i = 0; i < cpu_count; i++) {
+ 		cpu_kind_bits |= 1 << _topo_cpu_kinds[i];
+ 	}
+-	_recount_cpu_kind_count = __builtin_popcount(cpu_kind_bits);
++	/*
++	 * HakiOS: the tracks are indexed by the kind's number (RCT_CPU_EFFICIENCY is 1 whatever is running), so as
++	 * many as the highest kind's number and one. Counting the kinds present gave 1 when only efficiency cores
++	 * run (cpus=1 on a phone whose first core is a small one), and the first thread's time was written past
++	 * its one-track element, into the next: "element modified after free" in the tracks' zone.
++	 */
++	_recount_cpu_kind_count = cpu_kind_bits ? 32 - __builtin_clz(cpu_kind_bits) : 1;
+ 	assertf(_recount_cpu_kind_count <= RECOUNT_CPU_KIND_COUNT,
+ 	    "detected number of CPU kinds (%u) greater-than expected (%u), from bits 0x%x",
+ 	    _recount_cpu_kind_count, RECOUNT_CPU_KIND_COUNT, cpu_kind_bits);
+diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
+--- a/osfmk/kern/sched.h
++++ b/osfmk/kern/sched.h
+@@ -461,4 +461,12 @@ extern int sched_rt_n_backup_processors;
+ extern bool system_is_SMT;
+ #endif /* CONFIG_SCHED_SMT */
+ 
++/*
++ * The "secondaries" are not the second threads of hyperthreaded cores but slower cores of their
++ * own, each paired with a faster one (ml_pair_slow_processors() in osfmk/arm64/machine_routines.c):
++ * the scheduler still prefers the primaries, but what runs on one core does not slow the other.
++ * On homogeneous cores (QEMU virt) nothing pairs, so this stays false.
++ */
++extern bool sched_slow_secondaries;
++
+ #endif  /* _KERN_SCHED_H_ */
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1384,6 +1384,22 @@ sched_clutch_bucket_init(
+  *
+  * Initializer for clutch bucket groups.
+  */
++/*
++ * HakiOS: the pset a new thread group's threads prefer. Apple's performance controller (CLPC) recommends a cluster for
++ * every thread group; without it each one kept the boot CPU's cluster, the small cores on the Pixel 8 (zuma's cpu0 is
++ * an A510), and the default edges forbid E -> P spill, so the whole system ran on the three small cores while the five
++ * big ones sat idle (app launches 2-3 s, 100-300 ms scheduling delays). Once every CPU is up the first performance
++ * pset is preferred; until then the boot pset.
++ */
++static pset_id_t sched_edge_hakios_default_pset = (pset_id_t)-1;
++
++static pset_id_t
++sched_edge_default_pset_id(void)
++{
++	pset_id_t id = os_atomic_load(&sched_edge_hakios_default_pset, relaxed);
++	return id != (pset_id_t)-1 ? id : sched_boot_pset->pset_id;
++}
++
+ static void
+ sched_clutch_bucket_group_init(
+ 	sched_clutch_bucket_group_t clutch_bucket_group,
+@@ -1401,7 +1417,7 @@ sched_clutch_bucket_group_init(
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
+-	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_edge_default_pset_id(), relaxed);
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -5483,6 +5499,13 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
+ 		return false;
+ 	}
+ 
++	extern bool hakios_prime_move(processor_t processor, thread_t thread);
++	extern uint32_t hakios_prime_n[];
++	if (__improbable(hakios_prime_move(processor, thread))) {
++		os_atomic_inc(&hakios_prime_n[12], relaxed);
++		return true;
++	}
++
+ 	/*
+ 	 * On quantum expiry, check the migration bitmask if this thread should be migrated off this core.
+ 	 * A migration is only recommended if there's also an idle core available that needn't be avoided.
+@@ -6348,6 +6371,14 @@ sched_edge_cpu_init_completed(void)
+ 			os_atomic_or(&sched_edge_non_p_core_map, pset->cpu_bitmask, relaxed);
+ 		}
+ 	}
++	/* HakiOS: new thread groups prefer the first performance pset (see sched_edge_default_pset_id()) */
++	for (int pset_id = 0; pset_id < sched_num_psets; pset_id++) {
++		processor_set_t pset = pset_for_id(pset_id);
++		if (pset != PROCESSOR_SET_NULL && pset->pset_type == PSET_AMP_P) {
++			os_atomic_store(&sched_edge_hakios_default_pset, (pset_id_t)pset_id, relaxed);
++			break;
++		}
++	}
+ 	/* Build policy table for setting edge weight tunables based on pset types */
+ 	sched_clutch_edge edge_config_defaults[MAX_PSET_TYPES][MAX_PSET_TYPES];
+ 	sched_clutch_edge free_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
+@@ -6359,8 +6390,9 @@ sched_edge_cpu_init_completed(void)
+ 	edge_config_defaults[PSET_AMP_E][PSET_AMP_E] = free_spill;
+ 	/* P -> E */
+ 	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
+-	/* E -> P */
+-	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = no_spill;
++	/* E -> P (HakiOS: weighted, as no performance controller moves anything off the small cores) */
++	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = weighted_spill;
++	(void)no_spill;
+ #if HAS_MCORE
+ 	/* M -> M */
+ 	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -2109,6 +2109,7 @@ sched_vm_group_maintenance(void)
+ #define SCHED_AVOID_CPU0 0
+ #endif
+ 
++bool sched_slow_secondaries = false;
+ int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
+ int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
+ int sched_rt_n_backup_processors = SCHED_DEFAULT_BACKUP_PROCESSORS;
+@@ -2150,6 +2151,7 @@ bool
+ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+ {
+ 	processor_t ast_processor = NULL;
++	sched_ipi_type_t ipi_type = SCHED_IPI_NONE;
+ 
+ #if (DEVELOPMENT || DEBUG)
+ 	if (__improbable(sched_smt_balance == 0)) {
+@@ -2158,7 +2160,39 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+ #endif
+ 
+ 	assert(cprocessor == current_processor());
+-	if (cprocessor->is_SMT == FALSE) {
++	if (cprocessor->is_SMT == FALSE && !sched_slow_secondaries) {
++		goto smt_balance_exit;
++	}
++
++	if (sched_slow_secondaries) {
++		/*
++		 * A faster core is going idle: the thread of highest priority that runs on a slower one
++		 * (not a real-time one: those stay where they are) is sent here. Its core is made to
++		 * reschedule; a thread on a secondary goes back to the run queue then, and an idle
++		 * primary is where it is put.
++		 */
++		integer_t highest = -1;
++
++		if (cprocessor->processor_primary != cprocessor) {
++			goto smt_balance_exit;
++		}
++		uint64_t running_secondaries = (cpset->cpu_state_map[PROCESSOR_RUNNING] & ~cpset->primary_map &
++		    ~cpset->pending_AST_URGENT_cpu_mask);
++		for (int cpuid = lsb_first(running_secondaries); cpuid >= 0; cpuid = lsb_next(running_secondaries, cpuid)) {
++			processor_t sprocessor = processor_array[cpuid];
++
++			if (sprocessor->current_pri < BASEPRI_RTQUEUES && sprocessor->current_pri > highest &&
++			    sprocessor->current_pri > MINPRI) {
++				highest = sprocessor->current_pri;
++				ast_processor = sprocessor;
++			}
++		}
++		if (ast_processor != PROCESSOR_NULL) {
++			ipi_type = sched_ipi_action(ast_processor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
++			if (ipi_type == SCHED_IPI_NONE) {
++				ast_processor = PROCESSOR_NULL;
++			}
++		}
+ 		goto smt_balance_exit;
+ 	}
+ 
+@@ -2173,7 +2207,6 @@ sched_SMT_balance(processor_t cprocessor, processor_set_t cpset)
+ 
+ 	processor_t sprocessor;
+ 
+-	sched_ipi_type_t ipi_type = SCHED_IPI_NONE;
+ 	uint64_t running_secondary_map = (cpset->cpu_state_map[PROCESSOR_RUNNING] &
+ 	    ~cpset->primary_map);
+ 	for (int cpuid = lsb_first(running_secondary_map); cpuid >= 0; cpuid = lsb_next(running_secondary_map, cpuid)) {
+@@ -2578,6 +2611,10 @@ thread_select(thread_t          thread,
+ 
+ #if CONFIG_SCHED_SMT
+ 		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
++		if (needs_smt_rebalance && sched_slow_secondaries) {
++			/* (a slower core of its own: worth leaving only for a faster one that is idle) */
++			needs_smt_rebalance = (pset->recommended_bitmask & pset->primary_map & pset->cpu_state_map[PROCESSOR_IDLE]) != 0;
++		}
+ #endif /* CONFIG_SCHED_SMT */
+ 
+ 		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
+@@ -2727,7 +2764,7 @@ pick_new_rt_thread:
+ 				clear_pending_AST_bits(pset, processor, select_outcome);
+ 
+ #if CONFIG_SCHED_SMT
+-				if (processor->processor_secondary != NULL) {
++				if (processor->processor_secondary != NULL && !sched_slow_secondaries) {
+ 					processor_t sprocessor = processor->processor_secondary;
+ 					if ((sprocessor->state == PROCESSOR_RUNNING) || (sprocessor->state == PROCESSOR_DISPATCHING)) {
+ 						ipi_type = sched_ipi_action(sprocessor, NULL, SCHED_IPI_EVENT_SMT_REBAL);
+@@ -2800,7 +2837,8 @@ send_followup_ipi_before_idle:
+ 			}
+ 
+ #if CONFIG_SCHED_SMT
+-			if ((processor->processor_primary != processor) && (processor->processor_primary->current_pri >= BASEPRI_RTQUEUES)) {
++			if ((processor->processor_primary != processor) && (processor->processor_primary->current_pri >= BASEPRI_RTQUEUES) &&
++			    !sched_slow_secondaries) {
+ 				/* secondary can only run realtime thread */
+ 				if (select_outcome == IDLE_NONE) {
+ 					select_outcome = IDLE_SMT_PAIR_REALTIME;
+@@ -2981,6 +3019,11 @@ send_followup_ipi_before_idle:
+ 	return processor->idle_thread;
+ }
+ 
++extern uint32_t hakios_prime_n[16];
++extern uint32_t hakios_prime;
++static bool hakios_prime_wants(thread_t thread);
++bool hakios_prime_move(processor_t processor, thread_t thread);
++
+ /*
+  * thread_invoke
+  *
+@@ -3052,6 +3095,12 @@ thread_invoke(
+ 	assert((thread->state & (TH_RUN | TH_WAIT | TH_UNINT | TH_TERMINATE | TH_TERMINATE2)) == TH_RUN);
+ 	assert(thread->bound_processor == PROCESSOR_NULL || thread->bound_processor == processor);
+ 	thread_assert_runq_null(thread);
++	processor->hakios_wants = hakios_prime > 2 && hakios_prime_wants(thread);
++	if (thread->hakios_reserved) {
++		os_atomic_inc(&hakios_prime_n[9], relaxed);
++		thread->bound_processor = PROCESSOR_NULL;
++		thread->hakios_reserved = false;
++	}
+ 
+ 	/* Update SFI class based on other factors */
+ 	thread->sfi_class = sfi_thread_classify(thread);
+@@ -5097,6 +5146,123 @@ choose_processor_smt(
+  *	The thread must be locked.  The pset must be locked,
+  *	and the resulting pset is locked on return.
+  */
++/*
++ * HakiOS: the performance pset holds two kinds of cores (Tensor G3: four A715, then the X3), which XNU takes for equals; the lowest
++ * idle one is the usual choice, so the window server's display thread (priority 54, above every application's 47) filled an A715 at
++ * its top while the X3 sat idle (2026-12-22). With kern.hakios.prime=1 user threads above the applications' take the pset's last
++ * core, the fastest, when it is idle or runs something of less priority.
++ *
++ * The run queue is the pset's: whichever core looks first takes the thread, and that was the A715 whose own thread had just woken this
++ * one and then slept, while the X3 was still waking (4 % of Safari's samples on the X3 with 2). So the thread is bound to the
++ * chosen core until it has started there (thread_setrun -> thread_invoke, hakios_reserved).
++ */
++uint32_t hakios_prime = 3;
++/* counts since the start: 0 asked, 1 not the P cores, 2 priority too low, 3 an urgent interrupt under way, 4 idle: taken, 5 lower priority there: taken, 6 busy with as much,
++ * 7 its state neither, 8 reserved, 9 started there, 10 last core not the X3, 11 a core told to look again as the X3 went idle, 12 a thread moved */
++uint32_t hakios_prime_n[16];
++
++/* 1: the threads above an app's own; 2: those of the app in front as well; 3: of all these the ones that work (15 % of a core lately):
++ * with 2 any short job of priority 47 had the X3 when Safari's main thread woke, which then stayed on an A715 for milliseconds */
++static bool
++hakios_prime_wants(thread_t thread)
++{
++	if (thread->sched_pri < (hakios_prime > 1 ? BASEPRI_FOREGROUND : BASEPRI_FOREGROUND + 1) || thread->sched_pri > MAXPRI_USER) {
++		return false;
++	}
++	return hakios_prime < 3 || thread->cpu_usage >= sched_tick_interval / 4;
++}
++
++/* (sched_clutch.c, the pset locked) THREAD runs on PROCESSOR: should it move to the fastest core, which has nothing to do? */
++bool
++hakios_prime_move(processor_t processor, thread_t thread)
++{
++#if __AMP__
++	processor_set_t pset = processor->processor_set;
++
++	if (hakios_prime < 3 || pset->pset_type != PSET_AMP_P || !hakios_prime_wants(thread)) {
++		return false;
++	}
++	const int last = bit_first(pset->recommended_bitmask);
++
++	return last >= 0 && last != processor->cpu_id && !bit_test(pset->pending_AST_URGENT_cpu_mask, last) &&
++	       processor_array[last]->state == PROCESSOR_IDLE;
++#else
++	return false;
++#endif
++}
++
++/* the fastest core has nothing to do: a thread that wants it, on another of its pset, looks again (csw_check -> hakios_prime_move) */
++static void
++hakios_prime_idle(processor_t processor)
++{
++#if __AMP__
++	processor_set_t pset = processor->processor_set;
++
++	if (hakios_prime < 3 || pset->pset_type != PSET_AMP_P || processor->cpu_id != bit_first(pset->recommended_bitmask)) {
++		return;
++	}
++	processor_t found = PROCESSOR_NULL;
++
++	pset_lock(pset);
++	for (uint64_t map = pset->cpu_state_map[PROCESSOR_RUNNING] & pset->recommended_bitmask; map != 0;) {
++		const int cpu = bit_first(map);
++		processor_t p = processor_array[cpu];
++
++		bit_clear(map, cpu);
++		/* (the pset's lock does not hold its thread there: the priority alone is looked at here, the rest by that core itself) */
++		if (p != processor && p->current_pri >= BASEPRI_FOREGROUND && p->current_pri <= MAXPRI_USER &&
++		    (found == PROCESSOR_NULL || p->current_pri > found->current_pri) && p->hakios_wants) {
++			found = p;
++		}
++	}
++	pset_unlock(pset);
++	if (found != PROCESSOR_NULL) {
++		os_atomic_inc(&hakios_prime_n[11], relaxed);
++		cause_ast_check(found);
++	}
++#endif
++}
++
++static processor_t
++hakios_prime_processor(processor_set_t pset, thread_t thread)
++{
++#if __AMP__
++#define PRIME_N(k) os_atomic_inc(&hakios_prime_n[k], relaxed)
++	/* 1: the threads above an app's own; 2: those of the app in front as well */
++	if (!hakios_prime) {
++		return PROCESSOR_NULL;
++	}
++	PRIME_N(0);
++	if (pset->pset_type != PSET_AMP_P) {
++		PRIME_N(1);
++	} else if (!hakios_prime_wants(thread)) {
++		PRIME_N(2);
++	} else {
++		const int last = bit_first(pset->recommended_bitmask);
++
++		if (last != 8) {
++			PRIME_N(10);
++		}
++		if (last >= 0 && !bit_test(pset->pending_AST_URGENT_cpu_mask, last)) {
++			processor_t p = processor_array[last];
++
++			if (p->state == PROCESSOR_IDLE) {
++				PRIME_N(4);
++				return p;
++			}
++			if (p->state == PROCESSOR_RUNNING && p->current_pri < thread->sched_pri) {
++				PRIME_N(5);
++				return p;
++			}
++			PRIME_N(p->state == PROCESSOR_RUNNING ? 6 : 7);
++		} else {
++			PRIME_N(3);
++		}
++	}
++#endif
++	return PROCESSOR_NULL;
++}
++
+ processor_t
+ choose_processor(
+ 	processor_set_t         starting_pset,
+@@ -5109,6 +5275,11 @@ choose_processor(
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
++	processor_t prime = hakios_prime_processor(pset, thread);
++	if (prime != PROCESSOR_NULL) {
++		return prime;
++	}
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
+@@ -5600,6 +5771,11 @@ thread_setrun(
+ 		SCHED_DEBUG_CHOOSE_PROCESSOR_KERNEL_DEBUG_CONSTANT_IST(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_CHOOSE_PROCESSOR) | DBG_FUNC_NONE,
+ 		    (uintptr_t)thread_tid(thread), (uintptr_t)-1, processor->cpu_id, processor->state, 0);
+ 		assert((pset_available_cpu_count(pset) > 0) || (processor->state != PROCESSOR_OFF_LINE && processor->is_recommended));
++		if (__improbable(hakios_prime && hakios_prime_processor(pset, thread) == processor)) {
++			os_atomic_inc(&hakios_prime_n[8], relaxed);
++			thread->bound_processor = processor;
++			thread->hakios_reserved = true;
++		}
+ 	} else {
+ 		/*
+ 		 *	Bound case:
+@@ -6447,6 +6623,9 @@ processor_idle(
+ 
+ 	SCHED_STATS_INC(idle_transitions);
+ 	assert(processor->running_timers_active == false);
++	if (hakios_prime) {
++		hakios_prime_idle(processor);
++	}
+ 
+ 	recount_snapshot(&snap);
+ 	recount_processor_idle(&processor->pr_recount, &snap);
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -160,6 +160,7 @@ extern void mbuf_tag_init(void);
+ #include <security/mac_mach_internal.h>
+ #if CONFIG_VNGUARD
+ extern void vnguard_policy_init(void);
++extern void minimac_policy_init(void);
+ #endif
+ #endif
+ 
+@@ -834,6 +835,9 @@ kernel_bootstrap_thread(void)
+ 	kernel_bootstrap_log("vnguard_policy_init");
+ 	vnguard_policy_init();
+ #endif
++	/* stand-ins for the AMFI and Sandbox policies (bsd/kern/kern_minimac.c) */
++	kernel_bootstrap_log("minimac_policy_init");
++	minimac_policy_init();
+ #endif
+ 
+ #if CONFIG_DTRACE
+@@ -861,6 +865,14 @@ kernel_bootstrap_thread(void)
+ 	csm_initialize_provisioning_profiles();
+ #endif
+ 
++#ifndef BCM2837
++	/*
++	 * hakios: the non-Apple bring-up board registers no Image4 (img4if) or AMFI (amfi)
++	 * interface -- those come from closed AppleImage4 / AMFI kexts -- so trust_cache_runtime_init()
++	 * would panic ("image4 interface not available", kern_trustcache.c), and there is no static
++	 * trust cache to load.  Skip the whole trust-cache bring-up for this board, exactly as the
++	 * xnu-8796 hakios tree does.  hello is self-signed and code-signing enforcement is off here.
++	 */
+ 	kernel_bootstrap_log("trust_cache_init");
+ 
+ 	/* Initialize the runtime for the trust cache interface */
+@@ -868,6 +880,7 @@ kernel_bootstrap_thread(void)
+ 
+ 	/* Load the static and engineering trust caches */
+ 	load_static_trust_cache();
++#endif /* !BCM2837 */
+ 
+ 	kernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);
+ 
+@@ -1111,6 +1124,21 @@ scale_setup(void)
+ 		serverperfmode = (pe_serverperfmode != 0);
+ 	}
+ #if defined(__LP64__)
++	/*
++	 * If task_max or thread_max held garbage here, before any driver ran,
++	 * ulock_initialize's hash for thread_max threads would panic.
++	 * Put back to the built-in value, with what lies around it.
++	 */
++	if (task_max <= 0 || task_max > 100000 || thread_max <= 0 || thread_max > 500000) {
++		const uint32_t *around = (const uint32_t *)((uintptr_t)&task_max & ~(uintptr_t)0x1f) - 8;
++
++		printf("scale_setup: task_max %d thread_max %d are not what was built (%d, %d): something wrote the kernel's data; "
++		    "at %p: %08x %08x %08x %08x %08x %08x %08x %08x | %08x %08x %08x %08x %08x %08x %08x %08x\n", task_max, thread_max,
++		    CONFIG_TASK_MAX, CONFIG_THREAD_MAX, around, around[0], around[1], around[2], around[3], around[4], around[5], around[6],
++		    around[7], around[8], around[9], around[10], around[11], around[12], around[13], around[14], around[15]);
++		task_max = CONFIG_TASK_MAX;
++		thread_max = CONFIG_THREAD_MAX;
++	}
+ 	typeof(task_max) task_max_base = task_max;
+ 
+ 
+@@ -1138,8 +1166,11 @@ scale_setup(void)
+ 		task_threadmax = task_max;
+ 		thread_max = task_max * 5;
+ 	}
++	/* What it was worked out from */
++	printf("scale_setup: max_mem_actual %#llx sane_size %#llx serverperfmode %d scale %d base %d -> task_max %d thread_max %d\n",
++	    (unsigned long long)max_mem_actual, (unsigned long long)sane_size, (int)serverperfmode, scale, (int)task_max_base, task_max,
++	    thread_max);
+ 
+ #endif
+-
+ 	bsd_scale_setup(scale);
+ }
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -1940,6 +1940,19 @@ kernel_thread_start_priority(
+ 
+ 	*new_thread = thread;
+ 
++	/*
++	 * HakiOS: a kernel thread that its maker leaves unnamed is named after the function it runs, unslid
++	 * ("k:0x..."; nm on the kernel gives the function), so that every one can be told apart in the
++	 * per-thread times (proc_pidinfo) -- one used a third of a core with the phone idle and nothing said
++	 * whose it was. The maker's own name, given after this, replaces it.
++	 */
++	{
++		char name[32];
++
++		snprintf(name, sizeof(name), "k:%#llx", (unsigned long long)VM_KERNEL_UNSLIDE(continuation));
++		thread_set_thread_name(thread, name);
++	}
++
+ 	thread_mtx_lock(thread);
+ 	thread_start(thread);
+ 	thread_mtx_unlock(thread);
+@@ -3088,6 +3101,26 @@ thread_get_tag(thread_t th)
+ 	return thread_get_tag_internal(th);
+ }
+ 
++/*
++ * For apfs's lock statistics (bsd/miscfs/apfs/apfs_vnops.c): how long the current thread has
++ * been runnable (running included) and how long it has run, in mach_absolute_time() units.
++ * Taken before and after a wait for a lock, the two tell the wait apart: blocked, queued for
++ * a processor, or spinning on one.
++ */
++void thread_runnable_and_run_self(uint64_t *runnable, uint64_t *run);
++
++void
++thread_runnable_and_run_self(uint64_t *runnable, uint64_t *run)
++{
++	thread_t thread = current_thread();
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	uint64_t now = mach_absolute_time();
++
++	*runnable = thread->runnable_timer.all_bits + (now - thread->runnable_timer.tstamp);
++	*run = recount_current_thread_time_mach();
++	ml_set_interrupts_enabled(istate);
++}
++
+ uint64_t
+ thread_last_run_time(thread_t th)
+ {
+@@ -4244,57 +4277,6 @@ thread_get_txm_thread_stack(void)
+ 
+ #endif
+ 
+-#if CONFIG_DTRACE
+-uint32_t
+-dtrace_get_thread_predcache(thread_t thread)
+-{
+-	if (thread != THREAD_NULL) {
+-		return thread->t_dtrace_predcache;
+-	} else {
+-		return 0;
+-	}
+-}
+-
+-int64_t
+-dtrace_get_thread_vtime(thread_t thread)
+-{
+-	if (thread != THREAD_NULL) {
+-		return thread->t_dtrace_vtime;
+-	} else {
+-		return 0;
+-	}
+-}
+-
+-int
+-dtrace_get_thread_last_cpu_id(thread_t thread)
+-{
+-	if ((thread != THREAD_NULL) && (thread->last_processor != PROCESSOR_NULL)) {
+-		return thread->last_processor->cpu_id;
+-	} else {
+-		return -1;
+-	}
+-}
+-
+-int64_t
+-dtrace_get_thread_tracing(thread_t thread)
+-{
+-	if (thread != THREAD_NULL) {
+-		return thread->t_dtrace_tracing;
+-	} else {
+-		return 0;
+-	}
+-}
+-
+-uint16_t
+-dtrace_get_thread_inprobe(thread_t thread)
+-{
+-	if (thread != THREAD_NULL) {
+-		return thread->t_dtrace_inprobe;
+-	} else {
+-		return 0;
+-	}
+-}
+-
+ vm_offset_t
+ thread_get_kernel_stack(thread_t thread)
+ {
+@@ -4370,6 +4352,58 @@ kcov_stksz_set_thread_stack(thread_t thread, vm_offset_t stack)
+ }
+ #endif /* CONFIG_STKSZ */
+ 
++#if CONFIG_DTRACE
++uint32_t
++dtrace_get_thread_predcache(thread_t thread)
++{
++	if (thread != THREAD_NULL) {
++		return thread->t_dtrace_predcache;
++	} else {
++		return 0;
++	}
++}
++
++int64_t
++dtrace_get_thread_vtime(thread_t thread)
++{
++	if (thread != THREAD_NULL) {
++		return thread->t_dtrace_vtime;
++	} else {
++		return 0;
++	}
++}
++
++int
++dtrace_get_thread_last_cpu_id(thread_t thread)
++{
++	if ((thread != THREAD_NULL) && (thread->last_processor != PROCESSOR_NULL)) {
++		return thread->last_processor->cpu_id;
++	} else {
++		return -1;
++	}
++}
++
++int64_t
++dtrace_get_thread_tracing(thread_t thread)
++{
++	if (thread != THREAD_NULL) {
++		return thread->t_dtrace_tracing;
++	} else {
++		return 0;
++	}
++}
++
++uint16_t
++dtrace_get_thread_inprobe(thread_t thread)
++{
++	if (thread != THREAD_NULL) {
++		return thread->t_dtrace_inprobe;
++	} else {
++		return 0;
++	}
++}
++
++
+ int64_t
+ dtrace_calc_thread_recent_vtime(thread_t thread)
+ {
+diff --git a/osfmk/kern/thread.h b/osfmk/kern/thread.h
+--- a/osfmk/kern/thread.h
++++ b/osfmk/kern/thread.h
+@@ -681,6 +681,7 @@ struct thread {
+ 
+ 	/* Data used during setrun/dispatch */
+ 	processor_t             bound_processor;        /* bound to a processor? */
++	bool                    hakios_reserved;        /* ...only until it runs there (sched_prim.c, hakios_prime) */
+ 	processor_t             last_processor;         /* processor last dispatched on */
+ 	processor_t             chosen_processor;       /* Where we want to run this thread */
+ 
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -279,6 +279,9 @@ thread_policy_set(
+ 
+ 	if (!allow_qos_policy_set) {
+ 		if (thread_is_static_param(thread)) {
++			if (flavor == THREAD_TIME_CONSTRAINT_POLICY || flavor == THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY) {
++				printf("thread_policy: realtime refused: static_param thread\n");
++			}
+ 			return KERN_POLICY_STATIC;
+ 		}
+ 
+@@ -292,6 +295,7 @@ thread_policy_set(
+ 			}
+ 			thread_time_constraint_with_priority_policy_t info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 			if (info->priority != BASEPRI_RTQUEUES) {
++				printf("thread_policy: realtime with priority %u refused (only %d)\n", info->priority, BASEPRI_RTQUEUES);
+ 				return KERN_INVALID_ARGUMENT;
+ 			}
+ 		}
+@@ -303,8 +307,17 @@ thread_policy_set(
+ 		if ((th_wi_flags & TH_WORK_INTERVAL_FLAGS_HAS_WORKLOAD_ID) &&
+ 		    !(th_wi_flags & TH_WORK_INTERVAL_FLAGS_RT_ALLOWED)) {
+ 			/* Fail requests to become realtime for threads having joined workintervals
+-			 * with workload ID that don't have the rt-allowed flag. */
+-			return KERN_INVALID_POLICY;
++			 * with workload ID that don't have the rt-allowed flag.
++			 * HakiOS: the workload table iOS loads names the iPhone's own workloads; the audio server's I/O
++			 * thread (HAL) joins one it lacks the flag for here and then stops its I/O altogether (no sound,
++			 * 2026-12-18). Allowed, and said (the first 8 times). */
++			static uint32_t hakios_rt_told;
++			if (hakios_rt_told < 8) {
++				void *bsd = get_bsdtask_info(get_threadtask(thread));
++				hakios_rt_told++;
++				printf("thread_policy: realtime for a thread of %s[%d] in a work interval without rt-allowed: allowed\n",
++				    bsd ? proc_name_address(bsd) : "?", bsd ? proc_pid(bsd) : -1);
++			}
+ 		}
+ 	}
+ 
+@@ -321,6 +334,13 @@ thread_policy_set(
+ 	}
+ 
+ 	kr = thread_policy_set_internal(thread, flavor, policy_info, count);
++	if (kr != KERN_SUCCESS && (flavor == THREAD_TIME_CONSTRAINT_POLICY || flavor == THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY)) {
++		static uint32_t hakios_rt_fail;
++		if (hakios_rt_fail < 8) {
++			hakios_rt_fail++;
++			printf("thread_policy: realtime (flavor %d, count %u) failed: %d\n", flavor, count, kr);
++		}
++	}
+ 
+ 	if (req_qos.qos_tier != THREAD_QOS_UNSPECIFIED) {
+ 		if (kr != KERN_SUCCESS) {
+@@ -404,10 +424,31 @@ thread_policy_set_internal(
+ 
+ 		info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 
++		/*
++		 * HakiOS: the counter runs at 24.576 MHz here (min_rt_quantum 1228), and Apple's processes put 50 us as the
++		 * 24 MHz count they know from iPhones (1200): the audio server's I/O thread asked for exactly that and, refused,
++		 * gave up its I/O (no sound, 2026-12-18). A computation (and constraint) just under the least is raised to it.
++		 */
++		if (info->computation < min_rt_quantum && info->computation >= min_rt_quantum - min_rt_quantum / 16) {
++			if (info->constraint < min_rt_quantum) {
++				info->constraint = min_rt_quantum;
++			}
++			if (info->period != 0 && info->period < min_rt_quantum) {
++				info->period = min_rt_quantum;
++			}
++			info->computation = min_rt_quantum;
++		}
+ 
+ 		if (info->constraint < info->computation ||
+ 		    info->computation > max_rt_quantum ||
+ 		    info->computation < min_rt_quantum) {
++			/* HakiOS: said (the first 8 times): the audio server's I/O thread was refused here, 2026-12-18 */
++			static uint32_t hakios_rt_bad;
++			if (hakios_rt_bad < 8) {
++				hakios_rt_bad++;
++				printf("thread_policy: realtime refused: period %u computation %u constraint %u (quantum %u..%u)\n",
++				    info->period, info->computation, info->constraint, min_rt_quantum, max_rt_quantum);
++			}
+ 			result = KERN_INVALID_ARGUMENT;
+ 			break;
+ 		}
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -719,6 +719,18 @@ work_interval_get_priority(thread_t thread)
+ 	return priority;
+ }
+ 
++/*
++ * (hakios) What kind of work the thread's work interval is for: one of WORK_INTERVAL_TYPE_*,
++ * or WORK_INTERVAL_TYPE_LAST for a thread that has joined none.
++ */
++uint32_t
++kern_work_interval_type_of_thread(thread_t thread)
++{
++	const struct work_interval *work_interval = thread->th_work_interval;
++
++	return work_interval ? work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK : WORK_INTERVAL_TYPE_LAST;
++}
++
+ kern_return_t
+ kern_work_interval_get_policy(struct work_interval *work_interval,
+     integer_t *policy,
+diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
+--- a/osfmk/kern/work_interval.h
++++ b/osfmk/kern/work_interval.h
+@@ -132,6 +132,8 @@ extern kern_return_t
+ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
+ extern kern_return_t
+ kern_work_interval_set_name(mach_port_name_t port_name, char *name, size_t len);
++extern uint32_t
++kern_work_interval_type_of_thread(thread_t thread);
+ extern kern_return_t
+ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+     struct kern_work_interval_workload_id_args *workload_id_args);
+diff --git a/osfmk/mach/arm/thread_status.h b/osfmk/mach/arm/thread_status.h
+--- a/osfmk/mach/arm/thread_status.h
++++ b/osfmk/mach/arm/thread_status.h
+@@ -323,7 +323,7 @@ typedef _STRUCT_ARM_LEGACY_DEBUG_STATE arm_debug_state_t;
+ 
+ #ifdef XNU_KERNEL_PRIVATE
+ 
+-#if CONFIG_DTRACE
++#if CONFIG_DTRACE || defined(BCM2837) || DEVELOPMENT /* (a64emu.c sets registers) */
+ #define HAS_ADD_SAVED_STATE_PC          1
+ #define HAS_SET_SAVED_STATE_PC          1
+ #define HAS_SET_SAVED_STATE_LR          1

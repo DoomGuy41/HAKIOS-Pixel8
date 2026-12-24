@@ -1,0 +1,39 @@
+## @file
+#  RealTimeClockLib for the Pixel 8: the S2MPG14 PMIC's RTC through ACPM, read at boot (then the generic timer),
+#  written by SetTime. Never earlier than the build time.
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = ShibaRealTimeClockLib
+  FILE_GUID                      = 98fbf0eb-7a1c-4b6f-8187-5be5440120d6
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = RealTimeClockLib|DXE_RUNTIME_DRIVER
+
+[Sources]
+  ShibaRealTimeClockLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DxeServicesTableLib
+  IoLib
+  TimerLib
+  TimeBaseLib
+  UefiBootServicesTableLib
+  UefiRuntimeLib
+
+[Guids]
+  gEfiEventVirtualAddressChangeGuid
+
+[Depex.common.DXE_RUNTIME_DRIVER]
+  gEfiCpuArchProtocolGuid
+
+[BuildOptions]
+  # Floor and fallback: the build time (win/build-uefi.sh rebuilds this library every time).
+  *_*_*_CC_FLAGS = -DBUILD_EPOCH=$(SOURCE_DATE_EPOCH)

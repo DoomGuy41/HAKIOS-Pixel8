@@ -1,0 +1,21 @@
+/dts-v1/;
+// Google Pixel 8 (shiba), Tensor G3 (zuma). Started by the WinOnP8 UEFI (ShibaPkg) under its EL2 monitor:
+// the loader runs at EL1 under a stage-2 identity map. Values from the phone's live device tree
+// (WinOnP8/hwinfo/live/fdt.dts) and ShibaPkg (ShibaDisplayDxe: ABL's framebuffer, 1080x2400 BGRX).
+/ {
+	name = "shiba";
+	description = "Google Pixel 8";
+	soc = "zuma";
+	features = <>;                          // nothing of the Snapdragon drivers applies: first boots with none
+	backlight {
+		type = "soft";
+	};
+	loader {
+		fb-base = <0xFAC00000>;         // ShibaDisplayDxe's GOP: the framebuffer ABL leaves on the panel
+	};
+	boot {
+		fastboot-product = "shiba";
+		cpus = <1>;
+		bootargs = "gpu=0", "cpufreq=0", "buttons=0", "touchscreen=0", "wifi=0", "sound=0", "battery=0", "cpus=1";
+	};
+};

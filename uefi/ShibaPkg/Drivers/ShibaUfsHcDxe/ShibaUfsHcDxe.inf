@@ -1,0 +1,45 @@
+## @file
+#  Pixel 8 UFS host controller (reuses the link ABL brought up).
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = ShibaUfsHcDxe
+  FILE_GUID                      = 5d1b6c0e-3a0a-4f1e-9a52-8b5f3c1e7a30
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = ShibaUfsHcDxeEntry
+
+[Sources]
+  ShibaUfsHcDxe.c
+  cal/ufs-cal-if.c          # Google's UFS CAL, GPL-2.0-only (used in native mode, SHIBA_UFS_NATIVE=1)
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ShibaPkg/ShibaPkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DxeServicesTableLib
+  IoLib
+  MemoryAllocationLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEdkiiUfsHostControllerProtocolGuid     ## PRODUCES
+  gEdkiiUfsHcPlatformProtocolGuid         ## PRODUCES
+  gEfiDevicePathProtocolGuid              ## PRODUCES
+
+[Depex]
+  TRUE
+
+[BuildOptions]
+  GCC:*_*_*_CC_FLAGS = -I$(MODULE_DIR)/cal -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-function
+

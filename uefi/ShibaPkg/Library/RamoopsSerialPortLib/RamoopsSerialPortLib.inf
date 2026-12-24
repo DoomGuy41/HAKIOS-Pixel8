@@ -1,0 +1,21 @@
+## @file
+#  SerialPortLib into the ramoops console zone (log read back from Linux's pstore).
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = RamoopsSerialPortLib
+  FILE_GUID                      = 5d1b6c0e-3a0a-4f1e-9a52-8b5f3c1e7a03
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = SerialPortLib
+
+[Sources]
+  RamoopsSerialPortLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ShibaPkg/ShibaPkg.dec
+
+[LibraryClasses]
+  IoLib

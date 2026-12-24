@@ -1,0 +1,18 @@
+# made by the build, or yours alone: Apple's files, the phone's firmware, keys, images
+/ios26/
+/out/
+/firmware/
+/ssh/
+/xnu-12377-hakios/
+/xnu-12377-hakios-deps/
+/mesa/src/
+/mesa/src.new/
+/uefi/edk2/
+/uefi/Build/
+/uefi/Conf/
+/uefi/out/
+/uefi/avbtool
+/uefi/ShibaPkg/Hakios/
+*.ipsw
+*.simg
+__pycache__/

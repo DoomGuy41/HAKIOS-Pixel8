@@ -1,0 +1,28 @@
+/** @file
+  GTDT: architected timer PPIs 13/14/11/10 (DT timer node, flags 0x08 = level, active low).
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+#include "ShibaAcpi.h"
+
+/* Always-on: the per-core timer wakes the core in every idle state Windows is given (_LPI C2 stops it in hardware,
+ * the EL2 monitor wakes the core before the programmed deadline instead). */
+#define TIMER_FLAGS  (EFI_ACPI_6_3_GTDT_TIMER_FLAG_TIMER_INTERRUPT_POLARITY | EFI_ACPI_6_3_GTDT_TIMER_FLAG_ALWAYS_ON_CAPABILITY)
+
+EFI_ACPI_6_3_GENERIC_TIMER_DESCRIPTION_TABLE  Gtdt = {
+  SHIBA_ACPI_HEADER (
+    EFI_ACPI_6_3_GENERIC_TIMER_DESCRIPTION_TABLE_SIGNATURE,
+    EFI_ACPI_6_3_GENERIC_TIMER_DESCRIPTION_TABLE,
+    EFI_ACPI_6_3_GENERIC_TIMER_DESCRIPTION_TABLE_REVISION
+    ),
+  0xFFFFFFFFFFFFFFFF,                   // CntControlBase: not exposed
+  EFI_ACPI_RESERVED_DWORD,
+  29, TIMER_FLAGS,                      // secure EL1 physical
+  30, TIMER_FLAGS,                      // non-secure EL1 physical
+  27, TIMER_FLAGS,                      // virtual
+  26, TIMER_FLAGS,                      // non-secure EL2 physical
+  0xFFFFFFFFFFFFFFFF,                   // CntReadBase: not exposed
+  0,                                    // PlatformTimerCount
+  0                                     // PlatformTimerOffset
+};
+
+VOID *CONST  ReferenceAcpiTable = &Gtdt;

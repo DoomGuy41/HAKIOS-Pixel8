@@ -1,0 +1,2944 @@
+diff --git a/bsd/dev/arm/km.c b/bsd/dev/arm/km.c
+--- a/bsd/dev/arm/km.c
++++ b/bsd/dev/arm/km.c
+@@ -199,6 +199,15 @@ kmioctl(dev_t dev, u_long cmd, caddr_t data, int flag, proc_t p)
+ 		error = EINVAL;
+ 		break;
+ 
++	case TIOCSCTTY:
++		/*
++		 * The console is every daemon's standard error in this system. If
++		 * the first session leader to open it took it for its controlling
++		 * terminal, its exit would revoke the console for all the others.
++		 */
++		error = ENOTTY;
++		break;
++
+ 	/* Bodge in the CLOCAL flag as the km device is always local */
+ 	case TIOCSETA_32:
+ 	case TIOCSETAW_32:
+@@ -246,6 +255,9 @@ fallthrough:
+  *		assumptions here, this routine should be static (and
+  *		inlined, given there is only one call site).
+  */
++
++extern void loader_log_putc(char c);
++
+ int
+ kmputc(__unused dev_t dev, char c)
+ {
+@@ -357,6 +369,8 @@ kmoutput(struct tty * tp)
+ 		for (cp = buf; cp < &buf[cc]; cp++) {
+ 			/* output the buffer one charatcer at a time */
+ 			*cp = *cp & 0x7f;
++			/* What user space writes to /dev/console also goes to the loader's log. */
++			loader_log_putc((char)*cp);
+ 		}
+ 		if (cc > 1) {
+ 			console_write((char *)buf, cc);
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -75,6 +75,9 @@
+ #include <sys/kdebug.h>
+ 
+ #include <pexpert/pexpert.h>
++#if defined(__arm64__)
++#include <arm64/psci_smp.h>
++#endif
+ 
+ #include <console/serial_protos.h>
+ 
+@@ -345,7 +348,11 @@ arm_auxkc_init(void *mh, void *base)
+  */
+ 
+ __startup_func
++/* Bring-up checkpoints, see osfmk/arm64/loader_return.c */
++extern void loader_checkpoint(uint64_t n);
++
+ void
++
+ arm_init(
+ 	boot_args       *args)
+ {
+@@ -356,9 +363,12 @@ arm_init(
+ 	DTEntry chosen = NULL;
+ 	unsigned int dt_entry_size = 0;
+ 
++	loader_checkpoint(30);   /* hakios: reached arm_init (C) at all (ret from start.s worked) */
+ 	arm_slide_rebase_and_sign_image();
++	loader_checkpoint(31);   /* past slide/rebase/sign */
+ 
+ 	arm_static_if_init(args);
++	loader_checkpoint(32);   /* past static_if_init */
+ 
+ 	/* If kernel integrity is supported, use a constant copy of the boot args. */
+ 	const_boot_args = *args;
+@@ -368,7 +378,9 @@ arm_init(
+ 	reset_vector_vaddr = (vm_offset_t) &LowResetVectorBase;
+ #endif /* APPLEVIRTUALPLATFORM */
+ 
++	loader_checkpoint(4);   /* before cpu_data_init */
+ 	cpu_data_init(&BootCpuData);
++	loader_checkpoint(5);   /* past cpu_data_init */
+ #if defined(HAS_APPLE_PAC)
+ 	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
+ 	BootCpuData.rop_key = ml_default_rop_pid();
+@@ -376,6 +388,7 @@ arm_init(
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++	loader_checkpoint(6);   /* past PE_init_platform */
+ 
+ #if __arm64__
+ 	configure_timer_apple_regs();
+@@ -489,12 +502,16 @@ arm_init(
+ 	 * preemption level is not really meaningful for the bootstrap thread.
+ 	 */
+ 	thread->machine.preemption_count = 0;
++	loader_checkpoint(44);
+ 	cpu_bootstrap();
++	loader_checkpoint(13);
+ 
+ 	rtclock_early_init();
++	loader_checkpoint(14);
+ 
+ 	kernel_debug_string_early("kernel_startup_bootstrap");
+ 	kernel_startup_bootstrap();
++	loader_checkpoint(15);
+ 
+ 	/*
+ 	 * Initialize the timer callout world
+@@ -502,6 +519,7 @@ arm_init(
+ 	timer_call_init();
+ 
+ 	cpu_init();
++	loader_checkpoint(16);
+ 
+ 	processor_bootstrap();
+ 
+@@ -583,8 +601,11 @@ arm_init(
+ 
+ 	/* Setup debugging output. */
+ 	const unsigned int serial_exists = serial_init();
++	loader_checkpoint(18);
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
++	loader_checkpoint(19);
+ 	kprintf("kprintf initialized\n");
++	loader_checkpoint(50);   /* hakios: past the first kprintf */
+ 
+ 	serialmode = 0;
+ 	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
+@@ -614,6 +635,7 @@ arm_init(
+ 		}
+ 		serial_set_on_demand(on_demand);
+ 	}
++	loader_checkpoint(51);   /* hakios: past the serial boot-arg block */
+ 	if (kern_feature_override(KF_SERIAL_OVRD)) {
+ 		serialmode = 0;
+ 	}
+@@ -624,7 +646,9 @@ arm_init(
+ 		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
+ 		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
+ 	}
++	loader_checkpoint(52);   /* hakios: about to PE_create_console */
+ 	PE_create_console();
++	loader_checkpoint(20);
+ 
+ 	/* setup console output */
+ 	PE_init_printf(FALSE);
+@@ -687,6 +711,7 @@ arm_init(
+ 	 * against string vulnerabilities
+ 	 */
+ 	__stack_chk_guard &= ~(0xFFULL << 8);
++	loader_checkpoint(21);
+ 	machine_startup(args);
+ }
+ 
+@@ -696,6 +721,75 @@ arm_init(
+  *    Runs on S2R resume (all CPUs) and SMP boot (non-boot CPUs only).
+  */
+ 
++
++#if HAS_STD_PAC        /* hakios: pacib and the key registers do not exist on an ARMv8.2 core */
++/*
++ * hakios: the IB key a core really uses, before and after rewriting TTBR0 (which the hypervisor may
++ * trap): pacib of a fixed value is its fingerprint, the register read-back what the core claims. A
++ * leaf function, so that it signs no return address of its own across the write.
++ */
++struct hk_ibprobe { uint64_t before, after, reg_before, reg_after, cpacr, ttbr; };
++static void __attribute__((noinline))
++hk_ib_probe(struct hk_ibprobe *r)
++{
++	uint64_t v, ttbr;
++
++	__asm__ volatile ("mrs %0, cpacr_el1" : "=r" (r->cpacr));
++	v = 0xfffffff007004000ULL;
++	__asm__ volatile (".arch_extension pauth\n pacib %0, %1" : "+r" (v) : "r" (0x1234ULL));
++	r->before = v;
++	__asm__ volatile ("mrs %0, APIBKeyLo_EL1" : "=r" (r->reg_before));
++	__asm__ volatile ("mrs %0, ttbr0_el1\n msr ttbr0_el1, %0\n isb" : "=r" (ttbr) : : "memory");
++	r->ttbr = ttbr;
++	v = 0xfffffff007004000ULL;
++	__asm__ volatile ("pacib %0, %1" : "+r" (v) : "r" (0x1234ULL));
++	r->after = v;
++	__asm__ volatile ("mrs %0, APIBKeyLo_EL1" : "=r" (r->reg_after));
++}
++
++extern void loader_log_line(const char *line);
++
++/* no printf: on a core whose CPACR is not what was written, varargs (SIMD registers) trap */
++static char *
++hk_hex(char *o, uint64_t v)
++{
++	for (int i = 60; i >= 0; i -= 4) {
++		*o++ = "0123456789abcdef"[(v >> i) & 15];
++	}
++	*o++ = ' ';
++	return o;
++}
++
++void hk_ib_report(const char *where);
++void
++hk_ib_report(const char *where)
++{
++	struct hk_ibprobe r;
++	char line[200], *o = line;
++	const char *prefix = "hakios: ib ";
++
++	hk_ib_probe(&r);
++	while (*prefix) {
++		*o++ = *prefix++;
++	}
++	while (*where && o < line + 40) {
++		*o++ = *where++;
++	}
++	*o++ = ' ';
++	*o++ = (char)('0' + cpu_number());
++	*o++ = ' ';
++	o = hk_hex(o, r.before);
++	o = hk_hex(o, r.after);
++	o = hk_hex(o, r.reg_before);
++	o = hk_hex(o, r.reg_after);
++	o = hk_hex(o, r.cpacr);
++	o = hk_hex(o, r.ttbr);
++	*o++ = '\n';
++	*o = 0;
++	loader_log_line(line);
++}
++#endif /* HAS_STD_PAC */
++
+ void
+ arm_init_cpu(
+ 	cpu_data_t      *cpu_data_ptr,
+@@ -719,6 +813,10 @@ arm_init_cpu(
+ 
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
++#if defined(GENERIC_PSCI_SMP)
++	/* hakios: tell the PSCI SMP bring-up this secondary core reached arm_init_cpu() */
++	psci_smp_cpu_reached(PSCI_SMP_CPU_IN_KERNEL);
++#endif
+ 
+ #if APPLE_ARM64_ARCH_FAMILY
+ 	configure_late_apple_regs(false);
+@@ -750,6 +848,7 @@ arm_init_cpu(
+ 
+ #if __arm64__
+ 	wfe_timeout_init();
++
+ 	pmap_clear_user_ttb();
+ 	flush_mmu_tlb();
+ #endif
+@@ -850,6 +949,12 @@ arm_init_idle_cpu(
+ #endif
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
++#if defined(GENERIC_PSCI_SMP)
++	{
++		extern void psci_sleep_resumed(void);
++		psci_sleep_resumed();           /* hakios: the boot processor back in the system's sleep: does not return then */
++	}
++#endif
+ 
+ #if __arm64__
+ 	wfe_timeout_init();
+@@ -874,5 +979,11 @@ arm_init_idle_cpu(
+ 
+ 	fiq_context_init(FALSE);
+ 
++#if defined(GENERIC_PSCI_SMP)
++	{
++		extern void psci_smp_idle_resumed(void);
++		psci_smp_idle_resumed();        /* hakios: back from a power-down idle (psci_smp.c) */
++	}
++#endif
+ 	cpu_idle_exit(TRUE);
+ }
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -449,6 +449,22 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 	gARM_FEAT_AES = 1;
+ 	gARM_FEAT_SHA256 = 1;
+ 	bits |= kHasARMv8Crypto;
++#else
++	/*
++	 * A board configuration that does not say (this port's, for every phone it runs on): what the
++	 * processor says of itself. Qualcomm's cores and QEMU's all have the four; programs then use them.
++	 */
++	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN &&
++	    (isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN &&
++	    (isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN) {
++		gARM_FEAT_AES = 1;
++		gARM_FEAT_SHA1 = 1;
++		gARM_FEAT_SHA256 = 1;
++		gARM_FEAT_PMULL = (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN;
++		if (gARM_FEAT_PMULL) {
++			bits |= kHasARMv8Crypto;
++		}
++	}
+ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+ 
+ 	*commpage_bits |= bits;
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -635,6 +635,11 @@ cpu_signal_handler_internal(boolean_t disable_signal)
+ 		cpu_signal = os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
+ 	}
+ 
++#if defined(GENERIC_PSCI_SMP)
++	/* hakios: a core powered down with a deadline before core 0's timer (osfmk/arm64/psci_smp.c) */
++	extern void psci_c2_ipi(void);
++	psci_c2_ipi();
++#endif
+ 	while (cpu_signal & ~SIGPdisabled) {
+ #if DEVELOPMENT || DEBUG
+ 		if (cpu_signal & SIGPtest) {
+diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
+--- a/osfmk/arm/machine_cpuid.c
++++ b/osfmk/arm/machine_cpuid.c
+@@ -93,11 +93,17 @@ machine_arm_debug_info(void)
+ void
+ machine_do_mvfpid()
+ {
++	uint64_t pfr0;
++
+ 	cpuid_mvfp_info.neon = 1;
+ 	cpuid_mvfp_info.neon_hpfp = 1;
+-#if defined(__ARM_ARCH_8_2__)
+-	cpuid_mvfp_info.neon_fp16 = 1;
+-#endif /* defined(__ARM_ARCH_8_2__) */
++	/*
++	 * Half precision in AdvSIMD as the processor says it (ID_AA64PFR0_EL1.AdvSIMD, bits 23:20, is 1), not
++	 * as the kernel was compiled: a kernel built for ARMv8.0 runs on cores that have it, and
++	 * hw.optional.neon_fp16, read from the same register, must agree with this.
++	 */
++	__asm__ volatile ("mrs %0, ID_AA64PFR0_EL1" : "=r"(pfr0));
++	cpuid_mvfp_info.neon_fp16 = ((pfr0 >> 20) & 0xf) == 1;
+ }
+ 
+ arm_mvfp_info_t *
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -86,6 +86,9 @@
+ #include <arm/cpu_data_internal.h>
+ #include <arm/cpu_internal.h>
+ #include <arm/misc_protos.h>
++#if defined(__arm64__)
++#include <arm64/psci_smp.h>
++#endif
+ #include <libkern/OSKextLibPrivate.h>
+ #include <vm/vm_kern.h>
+ #include <kern/kern_cdata.h>
+@@ -1368,6 +1371,13 @@ wait_while_mp_kdp_trap(bool check_SIGPdebug)
+ 			found_SIGPdebug = true;
+ 			break;
+ 		}
++#if defined(GENERIC_PSCI_SMP)
++		/*
++		 * The panic this processor is waiting out ends in a return to the boot loader:
++		 * its interrupts are off here, so this is where it is told (psci_smp.c).
++		 */
++		psci_smp_stop_here();
++#endif
+ 		__builtin_arm_wfe();
+ 	}
+ 	os_atomic_clear_exclusive();
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -93,6 +93,8 @@
+ 
+ #include <pexpert/device_tree.h>
+ 
++MARK_AS_PMAP_TEXT static void pmap_phys_write_disable(vm_address_t va);
++
+ #include <san/kasan.h>
+ #include <sys/cdefs.h>
+ 
+@@ -128,6 +130,14 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
+ 
+ extern u_int32_t random(void); /* from <libkern/libkern.h> */
+ 
++/* hakios: a physical range of RAM outside the kernel's window that VM_WIMG_WCOMB maps as Normal
++ * non-cacheable (see wimg_to_pte); set by a driver before it maps its DMA memory there */
++extern pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
++/* hakios: a second such range (the GPU's memory in the loader's lowdma=, board/zuma_gpu.c) */
++extern pmap_paddr_t hakios_normal_nc2_lo, hakios_normal_nc2_hi;
++pmap_paddr_t hakios_normal_nc2_lo, hakios_normal_nc2_hi;
++pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
++
+ static bool alloc_asid(pmap_t pmap);
+ static void free_asid(pmap_t pmap);
+ static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
+@@ -4952,8 +4962,8 @@ pmap_page_protect_options_with_flush_range(
+ 			}
+ #endif
+ 			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
+-				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu, pte_p=%p, pve_p=%p",
++				    ppnum, pte_p, pve_p);
+ 			}
+ 			goto protect_skip_pve_pass1;
+ 		}
+@@ -6028,7 +6038,12 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WCOMB:
+-		if (is_dram_addr(pa)) {
++		/* hakios: RAM outside the kernel's own window that a driver uses for DMA (such as Wi-Fi heap in
++		 * the loader's lowdma=) is RAM all the same, and must be Normal non-cacheable rather than
++		 * Device: the driver bzero()s and memcpy()s it, and DC ZVA or an unaligned access to Device
++		 * memory is an alignment fault (panic "Unaligned kernel data abort" in bzero). */
++		if (is_dram_addr(pa) || (pa >= hakios_normal_nc_lo && pa < hakios_normal_nc_hi) ||
++		    (pa >= hakios_normal_nc2_lo && pa < hakios_normal_nc2_hi)) {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+@@ -7235,7 +7250,8 @@ void
+ pmap_sync_page_attributes_phys(
+ 	ppnum_t pp)
+ {
+-	flush_dcache((vm_offset_t) (pp << PAGE_SHIFT), PAGE_SIZE, TRUE);
++	/* (hakios: the page number is 32 bits wide and memory goes on above 4 GB: widen before shifting) */
++	flush_dcache((vm_offset_t) pp << PAGE_SHIFT, PAGE_SIZE, TRUE);
+ }
+ 
+ #if CONFIG_COREDUMP
+@@ -12243,7 +12259,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ #if XNU_MONITOR
+ 	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_lockdown_pages(kva, size, 0, ppl_writable);
++	/* No PPL on this platform: nothing to lock down. */
++	(void)kva; (void)size; (void)ppl_writable;
+ #endif
+ }
+ 
+@@ -12253,7 +12270,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ #if XNU_MONITOR
+ 	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_unlockdown_pages(kva, size, 0, ppl_writable);
++	/* No PPL on this platform: nothing to lock down. */
++	(void)kva; (void)size; (void)ppl_writable;
+ #endif
+ }
+ 
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -116,7 +116,13 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #else /* defined(ARM_LARGE_MEMORY) */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
++/*
++ * With 4K pages every GB of DRAM costs one L2 page in each of the two
++ * bootstrap mappings (start.s maps all of memSize). Apple sized this for a
++ * 2 GB device (8 pages); 20 pages cover 8 GB, enough for a boot image of
++ * several GB next to the kernel.
++ */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ 
+ typedef uint64_t tt_entry_t; /* translation table entry type */
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -64,6 +64,13 @@
+ 
+ #include <sys/kdebug.h>
+ 
++/* hakios: timer interrupt lateness per processor, in absolute-time ticks (24 MHz) */
++#define HAKIOS_TIMER_CPUS 16
++struct hakios_timer_stat {
++	uint64_t pops, early, late_sum, late_max, late_1ms, late_10ms;
++};
++extern struct hakios_timer_stat hakios_timer_stats[HAKIOS_TIMER_CPUS];
++
+ #define MAX_TIMEBASE_TRIES 10
+ 
+ int rtclock_init(void);
+@@ -319,6 +326,13 @@ clock_timebase_info(mach_timebase_info_t info)
+ /*
+  * Real-time clock device interrupt.
+  */
++struct hakios_timer_stat hakios_timer_stats[HAKIOS_TIMER_CPUS];
++#if defined(GENERIC_PSCI_SMP)
++extern uint32_t psci_c2_bcast;
++extern uint64_t psci_c2_pop(uint64_t time);
++extern void psci_c2_kick(uint64_t now);
++#endif
++
+ void
+ rtclock_intr(__unused unsigned int is_user_context)
+ {
+@@ -350,6 +364,12 @@ rtclock_intr(__unused unsigned int is_user_context)
+ 
+ 	if ((regs = cdp->cpu_int_state)) {
+ 		pc = get_saved_state_pc(regs);
++		{
++			extern void hakios_crumb(uint32_t place, uint32_t a, uint32_t b);
++			const uint64_t at = PSR64_IS_USER(get_saved_state_cpsr(regs)) ? pc : VM_KERNEL_UNSLIDE(pc);
++
++			hakios_crumb((uint32_t)cdp->cpu_number, (uint32_t)(at >> 32), (uint32_t)at);
++		}
+ 
+ #if __arm64__
+ 		user_mode = PSR64_IS_USER(get_saved_state_cpsr(regs));
+@@ -358,6 +378,27 @@ rtclock_intr(__unused unsigned int is_user_context)
+ 		pc = 0;
+ 		user_mode = 0;
+ 	}
++	/* hakios: how late each processor's timer interrupt comes after the deadline it was set for (kern.hakios.timer_stats) */
++	if (cdp->cpu_number < HAKIOS_TIMER_CPUS) {
++		struct hakios_timer_stat *ts = &hakios_timer_stats[cdp->cpu_number];
++		ts->pops++;
++		if (abstime >= cdp->rtcPop && cdp->rtcPop != EndOfAllTime) {
++			uint64_t late = abstime - cdp->rtcPop;
++			ts->late_sum += late;
++			if (late > ts->late_max) {
++				ts->late_max = late;
++			}
++			if (late > 24000) {
++				ts->late_1ms++;
++			}
++			if (late > 240000) {
++				ts->late_10ms++;
++			}
++		} else {
++			ts->early++;
++		}
++	}
++
+ 	if (abstime >= cdp->rtcPop) {
+ 		/* Log the interrupt service latency (-ve value expected by tool) */
+ 		KDBG_RELEASE(DECR_TRAP_LATENCY | DBG_FUNC_NONE,
+@@ -365,6 +406,11 @@ rtclock_intr(__unused unsigned int is_user_context)
+ 		    user_mode ? pc : VM_KERNEL_UNSLIDE(pc), user_mode);
+ 	}
+ 
++#if defined(GENERIC_PSCI_SMP)
++	if (psci_c2_bcast && cdp->cpu_number == 0) {
++		psci_c2_kick(abstime);
++	}
++#endif
+ 	/* call the generic etimer */
+ 	timer_intr(user_mode, pc);
+ }
+@@ -395,6 +441,13 @@ setPop(uint64_t time)
+ 	cpu_data_t * cdp;
+ 
+ 	cdp = getCpuDatap();
++#if defined(GENERIC_PSCI_SMP)
++	/* hakios: core 0 also wakes the cores powered down in C2 (osfmk/arm64/psci_smp.c psci_c2_pop()) */
++	if (psci_c2_bcast && cdp->cpu_number == 0) {
++		cdp->rtcPop = time;
++		time = psci_c2_pop(time);
++	}
++#endif
+ 	current_time = mach_absolute_time();
+ 
+ 	delay_time = deadline_to_decrementer(time, current_time);
+@@ -468,7 +521,12 @@ absolutetime_to_microtime(uint64_t       abstime,
+ 	*secs = t64 = abstime / rtclock_sec_divisor;
+ 	abstime -= (t64 * rtclock_sec_divisor);
+ 
+-	*microsecs = (uint32_t)(abstime / rtclock_usec_divisor);
++	/*
++	 * Not abstime / rtclock_usec_divisor: that divisor is the timebase's frequency over a million,
++	 * rounded down, which is exact for Apple's 24 MHz and not for a Qualcomm's 19.2 MHz or QEMU's
++	 * 62.5 MHz -- there the microseconds came to more than a second (up to 1008064 at 62.5 MHz).
++	 */
++	*microsecs = (uint32_t)((abstime * USEC_PER_SEC) / rtclock_sec_divisor);
+ }
+ 
+ void
+diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
+--- a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
++++ b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
+@@ -37,7 +37,7 @@
+ // #include <Availability.h>
+ #include <sys/cdefs.h>
+ 
+-#if defined(__clang__) && ((defined(__apple_build_version__) && __apple_build_version__ > 5010000))
++#if defined(__clang__) && (!defined(__apple_build_version__) || __apple_build_version__ > 5010000)
+ #define __USES_V_CRYPTO_INTRINSICS 1
+ #else
+ #define __USES_V_CRYPTO_INTRINSICS 0
+diff --git a/osfmk/arm64/corecrypto/sha256_compress_arm64.s b/osfmk/arm64/corecrypto/sha256_compress_arm64.s
+--- a/osfmk/arm64/corecrypto/sha256_compress_arm64.s
++++ b/osfmk/arm64/corecrypto/sha256_compress_arm64.s
+@@ -128,7 +128,9 @@ L_last_block:
+ 	Apple CoreOS vector & numerics
+ */
+ 
+-#if defined(__arm64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_SHA2)
++/* (the processor is asked for by the assembler here, not by the flags of the whole kernel, which leave SHA2 out) */
++#if defined(__arm64__) && defined(__ARM_NEON)
++.arch_extension crypto
+ 
+ #include "arm64_isa_compatibility.h"
+ #include "ccarm_pac_bti_macros.h"
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -586,7 +586,12 @@ cpu_idle(void)
+ #endif /* CONFIG_CPU_COUNTERS */
+ 
+ 	if (wfi) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY)
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(GENERIC_PSCI_SMP)
++		/*
++		 * (Not on the generic boards either. There a core keeps its cache while it waits,
++		 * and this would empty it by set and way every time: slow, wrong among several
++		 * processors, and under a hypervisor every one of those instructions is a trap.)
++		 */
+ 		platform_cache_idle_enter();
+ #endif
+ 
+@@ -611,6 +616,11 @@ cpu_idle(void)
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
+ #else
++#if defined(GENERIC_PSCI_SMP)
++		/* hakios: a power-down instead, when the next timer is far enough (psci_smp.c) */
++		extern bool psci_smp_idle_suspend(cpu_data_t *cdp);
++		if (!psci_smp_idle_suspend(cpu_data_ptr))
++#endif
+ 		__builtin_arm_wfi();
+ #endif
+ 
+diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
+--- a/osfmk/arm64/kpc.c
++++ b/osfmk/arm64/kpc.c
+@@ -1,180 +1,88 @@
+ /*
+- * Copyright (c) 2012-2023 Apple Inc. All rights reserved.
+- *
+- * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
+- *
+- * This file contains Original Code and/or Modifications of Original Code
+- * as defined in and that are subject to the Apple Public Source License
+- * Version 2.0 (the 'License'). You may not use this file except in
+- * compliance with the License. The rights granted to you under the License
+- * may not be used to create, or enable the creation or redistribution of,
+- * unlawful or unlicensed copies of an Apple operating system, or to
+- * circumvent, violate, or enable the circumvention or violation of, any
+- * terms of an Apple operating system software license agreement.
+- *
+- * Please obtain a copy of the License at
+- * http://www.opensource.apple.com/apsl/ and read it before using this file.
+- *
+- * The Original Code and all software distributed under the License are
+- * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+- * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+- * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+- * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+- * Please see the License for the specific language governing rights and
+- * limitations under the License.
+- *
+- * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ * Machine-dependent kpc (kernel performance counters) for non-Apple ARMv8
++ * cores. Apple does not publish its arm64 kpc.c. This version reports a PMU
++ * with no counters, so the kpc/kperf machinery stays linked but inert.
+  */
+-
+-#include <arm/cpu_data_internal.h>
+-#include <arm/cpu_internal.h>
+-#include <kern/cpu_number.h>
+ #include <kern/kpc.h>
+-#include <kern/thread.h>
+-#include <kern/processor.h>
+-#include <mach/mach_types.h>
+-#include <machine/machine_routines.h>
+-#include <kern/cpc.h>
+-#include <stdint.h>
++#include <kern/kern_types.h>
++#include <mach/kern_return.h>
+ #include <sys/errno.h>
+ 
+-// KPC's implementation is maintained for backwards-compatibility,
+-// but on ARM, its internals have been replaced by CPC.
+-
+-#if HAS_CPMU_PC_CAPTURE
+-int kpc_pc_capture = 1;
+-#else /* HAS_CPMU_PC_CAPTURE */
+ int kpc_pc_capture = 0;
+-#endif /* !HAS_CPMU_PC_CAPTURE */
+-
+-static uint64_t _kpc_read_pmesr(uint32_t counter);
+ 
+-#define KPC_ARM64_FIXED_COUNT        (2)
+-#define KPC_ARM64_CONFIGURABLE_COUNT (CPMU_PMC_COUNT - KPC_ARM64_FIXED_COUNT)
+-
+-#if CPMU_64BIT_PMCS
+-#define KPC_ARM64_COUNTER_WIDTH    (63)
+-#define KPC_ARM64_COUNTER_OVF_BIT  (63)
+-#else // CPMU_64BIT_PMCS
+-#define KPC_ARM64_COUNTER_WIDTH    (47)
+-#define KPC_ARM64_COUNTER_OVF_BIT  (47)
+-#endif // !CPMU_64BIT_PMCS
+-
+-/*
+- * Configuration registers that can be controlled by RAWPMU:
+- *
+- * All: PMCR2-4, OPMAT0-1, OPMSK0-1.
+- * Later: PM_MEMFLT_CTL23, PM_MEMFLT_CTL45, PMEFR2-9.
+- */
+-#if CPMU_EVENT_FILTERING
+-#define RAWPMU_CONFIG_COUNT 17
+-#else /* CPMU_EVENT_FILTERING */
+-#define RAWPMU_CONFIG_COUNT 7
+-#endif /* !CPMU_EVENT_FILTERING */
+-
+-#if CPMU_16BIT_EVENTS
+-#define PMESR_PMC_WIDTH UINT64_C(16)
+-#define PMESR_PMC_MASK  ((uint64_t)UINT16_MAX)
+-#else // CPMU_16BIT_EVENTS
+-#define PMESR_PMC_WIDTH UINT64_C(8)
+-#define PMESR_PMC_MASK  ((uint64_t)UINT8_MAX)
+-#endif // !CPMU_16BIT_EVENTS
+-
+-#define CFGWORD_EL0A32EN_MASK (0x10000)
+-#define CFGWORD_EL0A64EN_MASK (0x20000)
+-#define CFGWORD_EL1EN_MASK    (0x40000)
+-#define CFGWORD_EL3EN_MASK    (0x80000)
+-
+-kpc_config_t
+-kpc_config_arch_process(kpc_config_t config)
++void
++kpc_arch_init(void)
+ {
+-	if (cpc_is_secure()) {
+-		config &= ~CFGWORD_EL1EN_MASK;
+-	}
+-	return config;
+ }
+ 
+-cpc_event_flags_t
+-kpc_config_arch_flags(kpc_config_t config)
++uint32_t
++kpc_get_classes(void)
+ {
+-	// The low 16 bits of a configuration word selects the event.
+-	// Bits 16-19 are mapped to exception level filters.
+-
+-	cpc_event_flags_t flags = CPC_EF_NONE;
+-	// Assume no masks means all masks on.
+-	kpc_config_t all_on = CFGWORD_EL0A64EN_MASK | CFGWORD_EL0A32EN_MASK;
+-	if (!cpc_is_secure()) {
+-		all_on |= CFGWORD_EL1EN_MASK;
+-	}
+-	if ((config & (CFGWORD_EL0A64EN_MASK | CFGWORD_EL0A32EN_MASK |
+-	    CFGWORD_EL1EN_MASK)) == 0) {
+-		config |= all_on;
+-	}
+-	if (!(config & (CFGWORD_EL0A64EN_MASK | CFGWORD_EL0A32EN_MASK))) {
+-		flags |= CPC_EF_NO_USER;
+-	}
+-	if (!(config & CFGWORD_EL1EN_MASK)) {
+-		flags |= CPC_EF_NO_KERNEL;
+-	}
+-	return flags;
++	return 0;
+ }
+ 
+-#pragma mark - Non-CPC
+-
+-static uint32_t kpc_xread_sync;
+-static void
+-kpc_get_curcpu_counters_xcall(void *args)
++int
++kpc_get_pmu_version(void)
+ {
+-	struct kpc_get_counters_remote *handler = args;
+-
+-	assert(handler != NULL);
+-	assert(handler->buf != NULL);
++	return KPC_PMU_ERROR;
++}
+ 
+-	int offset = cpu_number() * handler->buf_stride;
+-	int r = kpc_get_curcpu_counters(handler->classes, NULL, &handler->buf[offset]);
++int
++kpc_set_sw_inc(uint32_t mask __unused)
++{
++	return ENOTSUP;
++}
+ 
+-	/* number of counters added by this CPU, needs to be atomic  */
+-	os_atomic_add(&(handler->nb_counters), r, relaxed);
++void
++kpc_idle(void)
++{
++}
+ 
+-	if (os_atomic_dec(&kpc_xread_sync, relaxed) == 0) {
+-		thread_wakeup((event_t) &kpc_xread_sync);
+-	}
++void
++kpc_idle_exit(void)
++{
+ }
+ 
+ int
+-kpc_get_all_cpus_counters(uint32_t classes, int *curcpu, uint64_t *buf)
++kpc_get_all_cpus_counters(uint32_t classes __unused, int *curcpu __unused, uint64_t *buf __unused)
+ {
+-	assert(buf != NULL);
++	return 0;
++}
+ 
+-	int enabled = ml_set_interrupts_enabled(FALSE);
++int
++kpc_get_fixed_counters(uint64_t *counterv __unused)
++{
++	return 0;
++}
+ 
+-	if (curcpu) {
+-		*curcpu = cpu_number();
+-	}
+-	struct kpc_get_counters_remote hdl = {
+-		.classes = classes,
+-		.nb_counters = 0,
+-		.buf = buf,
+-		.buf_stride = kpc_get_counter_count(classes)
+-	};
+-	cpu_broadcast_xcall(&kpc_xread_sync, TRUE, kpc_get_curcpu_counters_xcall, &hdl);
+-	int offset = hdl.nb_counters;
++int
++kpc_get_configurable_counters(uint64_t *counterv __unused, uint64_t pmc_mask __unused)
++{
++	return 0;
++}
+ 
+-	(void)ml_set_interrupts_enabled(enabled);
++boolean_t
++kpc_is_running_fixed(void)
++{
++	return FALSE;
++}
+ 
+-	return offset;
++boolean_t
++kpc_is_running_configurable(uint64_t pmc_mask __unused)
++{
++	return FALSE;
+ }
+ 
+ uint32_t
+ kpc_fixed_count(void)
+ {
+-	return KPC_ARM64_FIXED_COUNT;
++	return 0;
+ }
+ 
+ uint32_t
+ kpc_configurable_count(void)
+ {
+-	return KPC_ARM64_CONFIGURABLE_COUNT;
++	return 0;
+ }
+ 
+ uint32_t
+@@ -184,177 +92,61 @@ kpc_fixed_config_count(void)
+ }
+ 
+ uint32_t
+-kpc_configurable_config_count(uint64_t pmc_mask)
++kpc_configurable_config_count(uint64_t pmc_mask __unused)
+ {
+-	assert3u(kpc_popcount(pmc_mask), <=, kpc_configurable_count());
+-	return kpc_popcount(pmc_mask);
++	return 0;
+ }
+ 
+-int
+-kpc_get_fixed_config(kpc_config_t *configv __unused)
++uint32_t
++kpc_rawpmu_config_count(void)
+ {
+ 	return 0;
+ }
+ 
+-uint64_t
+-kpc_fixed_max(void)
++int
++kpc_get_fixed_config(kpc_config_t *configv __unused)
+ {
+-	return (1ULL << KPC_ARM64_COUNTER_WIDTH) - 1;
++	return 0;
+ }
+ 
+-uint64_t
+-kpc_configurable_max(void)
++int
++kpc_get_configurable_config(kpc_config_t *configv __unused, uint64_t pmc_mask __unused)
+ {
+-	return (1ULL << KPC_ARM64_COUNTER_WIDTH) - 1;
++	return 0;
+ }
+ 
+ int
+-kpc_get_configurable_config(kpc_config_t *configv, uint64_t pmc_mask)
++kpc_get_rawpmu_config(kpc_config_t *configv __unused)
+ {
+-	const uint32_t cfg_count = kpc_configurable_count();
+-	const uint32_t offset = kpc_fixed_count();
+-
+-	assert(configv != NULL);
+-
+-	for (uint32_t i = 0; i < cfg_count; ++i) {
+-		if ((1ULL << i) & pmc_mask) {
+-			*configv++ = _kpc_read_pmesr(i + offset);
+-		}
+-	}
+ 	return 0;
+ }
+ 
+-uint32_t
+-kpc_get_classes(void)
++uint64_t
++kpc_fixed_max(void)
+ {
+-	return KPC_CLASS_FIXED_MASK | KPC_CLASS_CONFIGURABLE_MASK |
+-	       KPC_CLASS_RAWPMU_MASK;
++	return 0;
+ }
+ 
+-int
+-kpc_get_pmu_version(void)
++uint64_t
++kpc_configurable_max(void)
+ {
+-	return KPC_PMU_ARM_APPLE;
++	return 0;
+ }
+ 
+-#pragma mark - Direct CPMU Access
+-
+-#define PMCR_PMC_8_9_OFFSET     (32)
+-#define PMCR_PMC_8_9_SHIFT(PMC) (((PMC) - 8) + PMCR_PMC_8_9_OFFSET)
+-#define PMCR_PMC_SHIFT(PMC)     (((PMC) <= 7) ? (PMC) : \
+-	                        PMCR_PMC_8_9_SHIFT(PMC))
+-
+-#define PMESR_SHIFT(PMC, OFF)     ((PMESR_PMC_WIDTH) * ((PMC) - (OFF)))
+-#define PMESR_EVT_MASK(PMC, OFF)  (PMESR_PMC_MASK << PMESR_SHIFT(PMC, OFF))
+-#define PMESR_EVT_CLEAR(PMC, OFF) (~PMESR_EVT_MASK(PMC, OFF))
+-
+-#define PMESR_EVT_DECODE(PMESR, PMC, OFF) \
+-	(((PMESR) >> PMESR_SHIFT(PMC, OFF)) & PMESR_PMC_MASK)
+-#define PMESR_EVT_ENCODE(EVT, PMC, OFF) \
+-	(((EVT) & PMESR_PMC_MASK) << PMESR_SHIFT(PMC, OFF))
+-
+-#define PMCR1_EL0_A32_OFFSET (0)
+-#define PMCR1_EL0_A64_OFFSET (8)
+-#define S3_1_C15_C1_0_A64_OFFSET (16)
+-#define PMCR1_EL3_A64_OFFSET (24)
+-
+-#define PMCR1_EL0_A32_SHIFT(PMC) (PMCR1_EL0_A32_OFFSET + PMCR_PMC_SHIFT(PMC))
+-#define PMCR1_EL0_A64_SHIFT(PMC) (PMCR1_EL0_A64_OFFSET + PMCR_PMC_SHIFT(PMC))
+-#define S3_1_C15_C1_0_A64_SHIFT(PMC) (S3_1_C15_C1_0_A64_OFFSET + PMCR_PMC_SHIFT(PMC))
+-#define PMCR1_EL3_A64_SHIFT(PMC) (PMCR1_EL0_A64_OFFSET + PMCR_PMC_SHIFT(PMC))
+-
+-#define PMCR1_EL0_A32_ENABLE_MASK(PMC) (UINT64_C(1) << PMCR1_EL0_A32_SHIFT(PMC))
+-#define PMCR1_EL0_A64_ENABLE_MASK(PMC) (UINT64_C(1) << PMCR1_EL0_A64_SHIFT(PMC))
+-#define S3_1_C15_C1_0_A64_ENABLE_MASK(PMC) (UINT64_C(1) << S3_1_C15_C1_0_A64_SHIFT(PMC))
+-
+-#define SREG_READ(SR)     ({ uint64_t VAL; \
+-	                     __asm__ volatile("mrs %0, " SR : "=r"(VAL)); \
+-	                     VAL; })
+-
+-/*
+- * Configuration registers that can be controlled by RAWPMU:
+- *
+- * All: PMCR2-4, OPMAT0-1, OPMSK0-1.
+- * Later: PM_MEMFLT_CTL23, PM_MEMFLT_CTL45, PMEFR2-9.
+- */
+-#if CPMU_EVENT_FILTERING
+-#define RAWPMU_CONFIG_COUNT 17
+-#else /* CPMU_EVENT_FILTERING */
+-#define RAWPMU_CONFIG_COUNT 7
+-#endif /* !CPMU_EVENT_FILTERING */
+-
+-uint32_t
+-kpc_rawpmu_config_count(void)
++int
++kpc_set_config_arch(struct kpc_config_remote *mp_config __unused)
+ {
+-	return RAWPMU_CONFIG_COUNT;
++	return ENOTSUP;
+ }
+ 
+ int
+-kpc_get_rawpmu_config(kpc_config_t *configv)
++kpc_set_period_arch(struct kpc_config_remote *mp_config __unused)
+ {
+-	configv[0] = SREG_READ("S3_1_C15_C2_0");
+-	configv[1] = SREG_READ("S3_1_C15_C3_0");
+-	configv[2] = SREG_READ("S3_1_C15_C4_0");
+-	configv[3] = SREG_READ("S3_1_C15_C7_0");
+-	configv[4] = SREG_READ("S3_1_C15_C8_0");
+-	configv[5] = SREG_READ("S3_1_C15_C9_0");
+-	configv[6] = SREG_READ("S3_1_C15_C10_0");
+-#if CPMU_EVENT_FILTERING
+-	configv[7] = SREG_READ("PM_MEMFLT_CTL23_EL1");
+-	configv[8] = SREG_READ("PM_MEMFLT_CTL45_EL1");
+-	/*
+-	 * Use coproc addresses for PMEFR{2,9} instead of register names due to rdar://152681387
+-	 */
+-	configv[9] = SREG_READ("S3_2_C15_C2_1");
+-	configv[10] = SREG_READ("S3_2_C15_C3_1");
+-	configv[11] = SREG_READ("S3_2_C15_C4_1");
+-	configv[12] = SREG_READ("S3_2_C15_C5_1");
+-	configv[13] = SREG_READ("S3_2_C15_C6_1");
+-	configv[14] = SREG_READ("S3_2_C15_C7_1");
+-	configv[15] = SREG_READ("S3_2_C15_C8_1");
+-	configv[16] = SREG_READ("S3_2_C15_C9_1");
+-#endif /* CPMU_EVENT_FILTERING */
+-	return 0;
++	return ENOTSUP;
+ }
+ 
+-static uint64_t
+-_kpc_read_pmesr(uint32_t counter)
++int
++kpc_set_running_arch(struct kpc_running_remote *mp_config __unused)
+ {
+-	uint64_t pmesr;
+-
+-	switch (counter) {
+-	case 2:
+-	case 3:
+-	case 4:
+-	case 5:
+-		pmesr = PMESR_EVT_DECODE(SREG_READ("S3_1_C15_C5_0"), counter, 2);
+-		break;
+-	case 6:
+-	case 7:
+-#if KPC_ARM64_CONFIGURABLE_COUNT > 6
+-	case 8:
+-	case 9:
+-#endif // KPC_ARM64_CONFIGURABLE_COUNT > 6
+-		pmesr = PMESR_EVT_DECODE(SREG_READ("S3_1_C15_C6_0"), counter, 6);
+-		break;
+-	default:
+-		pmesr = 0;
+-		break;
+-	}
+-
+-	kpc_config_t config = pmesr;
+-
+-	uint64_t pmcr1 = SREG_READ("S3_1_C15_C1_0");
+-
+-	if (pmcr1 & PMCR1_EL0_A32_ENABLE_MASK(counter)) {
+-		config |= CFGWORD_EL0A32EN_MASK;
+-	}
+-	if (pmcr1 & PMCR1_EL0_A64_ENABLE_MASK(counter)) {
+-		config |= CFGWORD_EL0A64EN_MASK;
+-	}
+-	if (pmcr1 & S3_1_C15_C1_0_A64_ENABLE_MASK(counter)) {
+-		config |= CFGWORD_EL1EN_MASK | CFGWORD_EL3EN_MASK;
+-	}
+-
+-	return config;
++	return ENOTSUP;
+ }
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -980,6 +980,136 @@ el1_sp1_serror_vector_long:
+ .endmacro
+ 
+ el0_synchronous_vector_64_long:
++#if !__ARM_KERNEL_PROTECT__
++	/*
++	 * hakios: a program's own read of the timer, answered at 24 MHz.  The kernel keeps its absolute
++	 * time in 24 MHz ticks, hakios_timebase_mul / 128 of the counter, because iOS is written for an iPhone's 24 MHz
++	 * (pexpert/arm/pe_identify_machine.c, osfmk/arm64/machine_routines.c); EL0's access to the counter
++	 * is taken away in CNTKCTL_EL1 then, and every mrs of CNTVCT_EL0, CNTPCT_EL0 or CNTFRQ_EL0 in
++	 * userspace -- mach_absolute_time() in libsyscall and the ~130 copies of it inlined across the
++	 * shared cache -- traps here.  The answer is worked out as the kernel's own reads are
++	 * (hw * mul >> 7), so it agrees with the commpage's timebase offset and with the kernel to the tick;
++	 * CNTFRQ_EL0 says 24000000.  It is done before anything of the thread is saved: four registers on
++	 * the exception stack, the result into Rt (those four through their slots, the rest through a table
++	 * of moves), ELR past the instruction, eret.  Nothing else is touched: the process's PAC keys are
++	 * still the ones loaded (fleh_dispatch64 swaps them later), interrupts stay masked throughout.
++	 * Anything else, or with tb24=0 (the counter is EL0's own then and never traps), goes on as before.
++	 *
++	 * ESR: EC 0x18 (MSR/MRS trap), IL 1, Op0 3, Op1 3, CRn 14, CRm 0, a read; Op2 0 CNTFRQ, 1 CNTPCT,
++	 * 2 CNTVCT; Rt any.  0xfff1fc1f masks Rt and Op2 out.
++	 */
++	stp		x0, x1, [sp, #-32]!
++	stp		x2, x3, [sp, #16]
++	mrs		x0, ESR_EL1
++	movz	w1, #0xfc1f
++	movk	w1, #0xfff1, lsl #16
++	and		w1, w0, w1
++	movz	w2, #0xf801
++	movk	w2, #0x6230, lsl #16
++	cmp		w1, w2
++	b.ne	Lhakios_tb_pass
++	ubfx	x1, x0, #17, #3						// Op2
++	cmp		x1, #2
++	b.hi	Lhakios_tb_pass
++	movz	x2, #0x3600							// CNTFRQ_EL0: 24000000
++	movk	x2, #0x16e, lsl #16
++	cbz		x1, Lhakios_tb_have
++	mrs		x2, CNTVCT_EL0						// the counter (CNTPCT too: the kernel's time is the virtual one)
++	adrp	x3, _hakios_timebase_mul@page
++	ldr		x3, [x3, _hakios_timebase_mul@pageoff]
++	mul		x2, x2, x3
++	lsr		x2, x2, #7							// at 24 MHz
++Lhakios_tb_have:
++	ubfx	x1, x0, #5, #5						// Rt
++	cmp		x1, #31
++	b.eq	Lhakios_tb_done						// xzr
++	cmp		x1, #3
++	b.hi	Lhakios_tb_high
++	str		x2, [sp, x1, lsl #3]				// x0..x3: into its slot, restored below
++	b		Lhakios_tb_done
++Lhakios_tb_high:
++	adr		x3, Lhakios_tb_moves
++	add		x3, x3, x1, lsl #3
++	br		x3
++Lhakios_tb_moves:								// entry n (8 bytes) moves the answer into xn
++	mov		x0, x2
++	b		Lhakios_tb_done
++	mov		x1, x2
++	b		Lhakios_tb_done
++	mov		x2, x2
++	b		Lhakios_tb_done
++	mov		x3, x2
++	b		Lhakios_tb_done
++	mov		x4, x2
++	b		Lhakios_tb_done
++	mov		x5, x2
++	b		Lhakios_tb_done
++	mov		x6, x2
++	b		Lhakios_tb_done
++	mov		x7, x2
++	b		Lhakios_tb_done
++	mov		x8, x2
++	b		Lhakios_tb_done
++	mov		x9, x2
++	b		Lhakios_tb_done
++	mov		x10, x2
++	b		Lhakios_tb_done
++	mov		x11, x2
++	b		Lhakios_tb_done
++	mov		x12, x2
++	b		Lhakios_tb_done
++	mov		x13, x2
++	b		Lhakios_tb_done
++	mov		x14, x2
++	b		Lhakios_tb_done
++	mov		x15, x2
++	b		Lhakios_tb_done
++	mov		x16, x2
++	b		Lhakios_tb_done
++	mov		x17, x2
++	b		Lhakios_tb_done
++	mov		x18, x2
++	b		Lhakios_tb_done
++	mov		x19, x2
++	b		Lhakios_tb_done
++	mov		x20, x2
++	b		Lhakios_tb_done
++	mov		x21, x2
++	b		Lhakios_tb_done
++	mov		x22, x2
++	b		Lhakios_tb_done
++	mov		x23, x2
++	b		Lhakios_tb_done
++	mov		x24, x2
++	b		Lhakios_tb_done
++	mov		x25, x2
++	b		Lhakios_tb_done
++	mov		x26, x2
++	b		Lhakios_tb_done
++	mov		x27, x2
++	b		Lhakios_tb_done
++	mov		x28, x2
++	b		Lhakios_tb_done
++	mov		x29, x2
++	b		Lhakios_tb_done
++	mov		x30, x2
++	b		Lhakios_tb_done
++Lhakios_tb_done:
++	adrp	x3, EXT(hakios_tb_emulated)@page
++	add		x3, x3, EXT(hakios_tb_emulated)@pageoff
++	ldr		x1, [x3]
++	add		x1, x1, #1
++	str		x1, [x3]
++	mrs		x0, ELR_EL1
++	add		x0, x0, #4
++	msr		ELR_EL1, x0
++	ldp		x2, x3, [sp, #16]
++	ldp		x0, x1, [sp], #32
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++Lhakios_tb_pass:
++	ldp		x2, x3, [sp, #16]
++	ldp		x0, x1, [sp], #32
++#endif /* !__ARM_KERNEL_PROTECT__ */
+ 	EL0_64_VECTOR	sync
+ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+@@ -1061,15 +1191,48 @@ check_ktrr_sctlr_trap:
+ 	.text
+ 	.align 2
+ fleh_dispatch64:
+-#if HAS_APPLE_PAC
++#if HAS_APPLE_PAC && !HAS_STD_PAC
++	/*
++	 * Apple PAC: the kernel's IA key is always live for in-kernel pacia, so the handler
++	 * pointer can be signed here on entry.
++	 */
+ 	pacia	x1, sp
+ #endif
++	/*
++	 * hakios/HAS_STD_PAC: do NOT sign the handler here.  Standard PAC shares one set of key
++	 * registers between EL0 and EL1, so an exception from EL0 arrives with the process's keys
++	 * still loaded; signing x1 now would use the user IA key, but the braa below (after the
++	 * kernel keys are restored) authenticates with the kernel IA key -> FPAC.  The pacia is
++	 * deferred until just after the key reload, exactly as the xnu-8796 hakios tree did.
++	 */
+ 
+ 	/* Save arm_saved_state64 */
+ 	SPILL_REGISTERS KERNEL_MODE, options_register=x2
+ 
+ 	/* If exception is from userspace, zero unused registers */
+ 	and		x23, x23, #(PSR64_MODE_EL_MASK)
++#if HAS_STD_PAC
++	/*
++	 * Standard ARM has one set of pointer authentication key registers for EL0 and EL1, and an
++	 * exception taken from EL0 arrives with that process's keys in them (the return path below
++	 * put them there).  The kernel's own return addresses are signed with its keys, so they
++	 * have to be back before anything signed runs.  This is the first such point: the register
++	 * spill above only signs the thread state with the GA key, which is never swapped.
++	 */
++	cbnz	x23, 9f							// from EL1: the kernel's keys are in place
++	adrp	x24, EXT(pac_std_keys)@page
++	add		x24, x24, EXT(pac_std_keys)@pageoff
++	PAC_STD_LOAD_KEYS x24, x9, x10
++	isb	sy
++9:
++	/*
++	 * hakios: the kernel keys are now in place (either reloaded just above for an EL0-origin
++	 * exception, or already live for one from EL1), so sign the FLEH handler pointer with the
++	 * kernel IA key.  x1 still holds the plain handler (adrp/add in the vector); it is unchanged
++	 * by SPILL_REGISTERS and the key reload, and sp is the same value the braa below uses.
++	 */
++	pacia	x1, sp
++#endif /* HAS_STD_PAC */
+ 	cmp		x23, #(PSR64_MODE_EL0)
+ 	bne		1f
+ 
+@@ -1949,6 +2112,21 @@ Lskip_el0_eret_mapping:
+ #endif /* !__ARM_KERNEL_PROTECT__ */
+ 
+ Lexception_return_restore_registers:
++#if HAS_STD_PAC
++	/*
++	 * On the way out the keys have to be the process's, not the kernel's, by the time control
++	 * reaches EL0.  This is the last point that can program them; the eret at the end of the
++	 * path is a context synchronization event, so no isb is needed.  A return to EL1 (a kernel
++	 * thread, or a nested exception) keeps the kernel's keys, which are in place already.
++	 */
++	ldr		w9, [sp, SS64_CPSR]
++	tbnz	w9, PSR64_MODE_EL_SHIFT, 9f
++	mrs		x9, TPIDR_EL1						// the process whose keys these are
++	adrp	x10, EXT(pac_std_keys)@page
++	add		x10, x10, EXT(pac_std_keys)@pageoff
++	PAC_STD_LOAD_USER_KEYS x10, x9, x11, x12, x13, x14, x15, x2, x3
++9:
++#endif /* HAS_STD_PAC */
+ 	mov 	x0, sp								// x0 = &pcb
+ 	// Loads authed $x0->ss_64.pc into x1 and $x0->ss_64.cpsr into w2
+ 	AUTH_THREAD_STATE_IN_X0	x20, x21, x22, x23, x24, x25, el0_state_allowed=1
+diff --git a/osfmk/arm64/loose_ends.c b/osfmk/arm64/loose_ends.c
+--- a/osfmk/arm64/loose_ends.c
++++ b/osfmk/arm64/loose_ends.c
+@@ -48,6 +48,8 @@
+ 
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map.h>
++#include <vm/vm_map_xnu.h>
++#include <vm/vm_fault_xnu.h>
+ #include <vm/pmap.h>
+ 
+ #include <arm/misc_protos.h>
+@@ -82,6 +84,7 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ 	ppnum_t         pn_dst;
+ 	addr64_t        end __assert_only;
+ 	kern_return_t   res = KERN_SUCCESS;
++	unsigned int    retries = 0;
+ 
+ 	if (!BCOPY_PHYS_SRC_IS_USER(flags)) {
+ 		assert(!__improbable(os_add_overflow(src, bytes, &end)));
+@@ -245,9 +248,34 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ 			mp_enable_preemption();
+ 		}
+ 
++		/*
++		 * HakiOS: a copy through a window runs with preemption disabled, where vm_fault() gives up at once: a user page
++		 * that was not mapped yet made it EFAULT. Apple's kernels never see it (all their memory is in the physical
++		 * aperture, so user copies need no window); here part of the DRAM is not, and one in some thousand writes from a
++		 * mapped file failed (locationd's abort at nearly every boot). Bring the user's pages in, then copy again.
++		 */
++		if (res != KERN_SUCCESS && (use_copy_window_src || use_copy_window_dst) && get_preemption_level() == 0 &&
++		    (BCOPY_PHYS_SRC_IS_USER(flags) || BCOPY_PHYS_DST_IS_USER(flags)) && retries++ < 32) {
++			const bool from_user = BCOPY_PHYS_SRC_IS_USER(flags);
++			const vm_map_offset_t first = (vm_map_offset_t)(from_user ? src : dst);
++			vm_map_t map = current_map();
++			kern_return_t kr = KERN_SUCCESS;
++
++			for (vm_map_offset_t at = vm_map_trunc_page(first, vm_map_page_mask(map));
++			    kr == KERN_SUCCESS && at < first + count; at += vm_map_page_size(map)) {
++				kr = vm_fault(map, at, from_user ? VM_PROT_READ : (VM_PROT_READ | VM_PROT_WRITE), FALSE,
++				    VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
++			}
++			if (kr == KERN_SUCCESS) {
++				res = KERN_SUCCESS;
++				continue;
++			}
++		}
++
+ 		src += count;
+ 		dst += count;
+ 		bytes -= count;
++		retries = 0;
+ 	}
+ 	return res;
+ }
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -907,6 +907,9 @@ ml_get_machine_mem(void)
+ 	return machine_info.memory_size;
+ }
+ 
++extern void loader_return(void);
++extern void hakios_adreno_stop(void);
++
+ __attribute__((noreturn))
+ void
+ halt_all_cpus(boolean_t reboot)
+@@ -918,6 +921,9 @@ halt_all_cpus(boolean_t reboot)
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
++	/* No platform driver powers the machine off: hand control (and the log) back to the loader. */
++	hakios_adreno_stop();
++	loader_return();
+ 	while (1) {
+ 		;
+ 	}
+@@ -1140,6 +1146,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
+ #endif
+ }
+ 
++/*
++ * The slower cores (an L2 access penalty, or the loader's "small-core"): each is made the SMT
++ * sibling ("secondary") of a faster core of its own, and the scheduler then treats it as XNU
++ * treats the second thread of a hyperthreaded core: a thread is put on it only when no faster
++ * core is idle or running something of lower priority; it looks for work only when none of
++ * them is idle; and what runs on it goes back to the run queue at every rescheduling, to be
++ * put on a faster core that has come free meanwhile. (XNU itself pairs such a core with the
++ * boot processor, which allows one of them; the phone has three: with cpus=8, cores 3, 2 and
++ * 1 go with 4, 5 and 6, so that 7, the boot core and the fastest, where real-time threads go
++ * first, stays alone: the scheduler idles a secondary while its primary runs a real-time
++ * thread.)
++ */
++static uint32_t small_cores_apart = 2;          /* boot-arg small_cores, read in ml_parse_cpu_topology() (before tunables are) */
++static int ml_slow_core_partner[MAX_CPUS];      /* by cpu_id: the faster core it is paired with, -1 if none */
++
++extern void loader_log_line(const char *line);
++
++/*
++ * hakios/xnu-12377: the slow-core ("secondary") pairing is a big.LITTLE optimization that used
++ * struct processor's processor_primary field and processor_set_primary(), both removed by
++ * xnu-12377's scheduler refactor.  It is irrelevant on the homogeneous cores this port boots on
++ * (QEMU virt; ml_choose_slow_core_partners() would find no pairs anyway), so both are no-ops here.
++ * Reintroducing it means adapting to 12377's new scheduler topology (see docs/ARM64E.md M4).
++ */
++static void
++ml_choose_slow_core_partners(void)
++{
++	for (int i = 0; i < MAX_CPUS; i++) {
++		ml_slow_core_partner[i] = -1;
++	}
++}
++
++static void
++ml_pair_slow_processors(int cpu_id)
++{
++	(void)cpu_id;
++	(void)small_cores_apart;
++	(void)loader_log_line;
++}
++
++/* How long processor cpu_id has been idle since it started, in mach_absolute_time() units (board/bench.c's cpuload). */
++bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
++
++bool
++ml_cpu_idle_time(int cpu_id, uint64_t *idle)
++{
++	struct recount_usage usage = { 0 };
++
++	if (cpu_id < 0 || cpu_id >= MAX_CPUS || processor_array[cpu_id] == PROCESSOR_NULL) {
++		return false;
++	}
++	recount_processor_usage(&processor_array[cpu_id]->pr_recount, &usage, idle);
++	return true;
++}
++
+ void
+ ml_parse_cpu_topology(void)
+ {
+@@ -1153,6 +1214,7 @@ ml_parse_cpu_topology(void)
+ 	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
+ 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+ 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
++	PE_parse_boot_argn("small_cores", &small_cores_apart, sizeof(small_cores_apart));
+ 
+ 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+ 	// so that we trigger a panic later in the boot process, once serial is enabled.
+@@ -1218,6 +1280,11 @@ ml_parse_cpu_topology(void)
+ 
+ 		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
+ 
++		cpu->l2_access_penalty = (uint32_t)ml_readprop(child, "l2-access-penalty", 0);
++		if (cpu->l2_access_penalty == 0 && ml_readprop(child, "small-core", 0) != 0 && small_cores_apart) {
++			cpu->l2_access_penalty = 1;
++		}
++
+ 		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
+ 		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
+ 		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
+@@ -1334,6 +1401,7 @@ ml_parse_cpu_topology(void)
+ 	cluster_offsets[0] = 0;
+ #endif
+ 	assert(topology_info.boot_cpu != NULL);
++	ml_choose_slow_core_partners();
+ 	ml_read_chip_revision(&topology_info.chip_revision);
+ 	ml_cluster_power_override(&topology_info.cluster_power_down);
+ 
+@@ -1414,7 +1482,7 @@ ml_get_boot_cluster_type(void)
+ int
+ ml_get_cpu_number(uint32_t phys_id)
+ {
+-	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
++	phys_id &= MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;   /* (support Aff0, Aff1, and Aff2) */
+ 
+ 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+ 		if (topology_info.cpus[i].phys_id == phys_id) {
+@@ -1705,6 +1773,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 
+ 	processor_t processor = PERCPU_GET_WITH_BASE(other_percpu_base(this_cpu_datap->cpu_number), processor);
+ 	*processor_out = processor;
++	/*
++	 * Cores with a non-zero L2 access penalty (or the loader's "small-core") are de-prioritized by
++	 * the scheduler, each paired with a faster core of its own rather than all with the boot
++	 * processor (ml_choose_slow_core_partners()).  A no-op on homogeneous cores (QEMU virt).
++	 */
++	ml_pair_slow_processors(this_cpu_datap->cpu_number);
+ 	if (!is_boot_cpu) {
+ 		smr_cpu_init(*processor_out);
+ 	}
+@@ -2465,6 +2539,23 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+ #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
+ #endif
+ 
++/*
++ * hakios: the timer at 24 MHz for iOS (pexpert/arm/pe_identify_machine.c says why).  The kernel's
++ * absolute time is the counter * hakios_timebase_mul / 128 (160 for a 19.2 MHz counter: 5/4; 125 for
++ * the Pixel 8's 24.576 MHz), rounded down, which is just what the EL0 vector answers a program's own
++ * mrs CNTVCT_EL0 with (osfmk/arm64/locore.s), so the kernel, the commpage's offsets and every reader in userspace agree
++ * to the tick.  hakios_tb_emulated counts those answers (approximately: no atomics in the vector).
++ */
++extern bool hakios_timebase_24;
++uint64_t hakios_tb_emulated;
++extern uint64_t hakios_timebase_mul;
++
++static inline uint64_t
++hakios_timebase(uint64_t hw)
++{
++	return __probable(hakios_timebase_24) ? (hw * hakios_timebase_mul) >> 7 : hw;
++}
++
+ /*
+  * Assumes fiq, irq disabled.
+  */
+@@ -2476,6 +2567,13 @@ ml_set_decrementer(uint32_t dec_value)
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 	cdp->cpu_decrementer = dec_value;
+ 
++	/* hakios: the kernel's ticks are 24 MHz ones, the decrementer counts the crystal (rounded up: never early) */
++	if (hakios_timebase_24) {
++		uint64_t hw = (((uint64_t)dec_value << 7) + hakios_timebase_mul - 1) / hakios_timebase_mul;
++
++		dec_value = hw > INT32_MAX ? INT32_MAX : (uint32_t)hw;  /* (a negative one would be due at once) */
++	}
++
+ 	if (cdp->cpu_set_decrementer_func) {
+ 		cdp->cpu_set_decrementer_func(dec_value);
+ 	} else {
+@@ -2490,7 +2588,7 @@ ml_set_decrementer(uint32_t dec_value)
+ static inline uint64_t
+ speculative_timebase(void)
+ {
+-	return __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
++	return hakios_timebase(__builtin_arm_rsr64(KERNEL_CNTVCT_EL0));
+ }
+ 
+ /**
+@@ -2502,7 +2600,7 @@ static inline uint64_t
+ nonspeculative_timebase(void)
+ {
+ #if   __ARM_ARCH_8_6__
+-	return __builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0);
++	return hakios_timebase(__builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0));
+ #else
+ 	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
+ 	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
+@@ -2619,6 +2717,11 @@ ml_get_decrementer(void)
+ 		assert(wide_val == (uint64_t)dec);
+ 	}
+ 
++	/* hakios: back to the kernel's 24 MHz ticks (what is left; an expired, negative one as it is) */
++	if (hakios_timebase_24 && (int32_t)dec > 0) {
++		dec = (uint32_t)(((uint64_t)dec * hakios_timebase_mul) >> 7);
++	}
++
+ 	return dec;
+ }
+ 
+@@ -2677,6 +2780,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ 
+ 	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
+ 
++	/*
++	 * hakios: the register comes from Linux, which left its own event-stream index and EL0's access
++	 * to the counter in it; OR-ing ours on top of that kept both.  Start from none of either.
++	 */
++	cntkctl &= ~(uint64_t)(CNTKCTL_EL1_EVENTI_MASK | CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN |
++	    CNTKCTL_EL1_PL0VTEN | CNTKCTL_EL1_PL0PTEN);
+ 	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
+ 	cntkctl |= CNTKCTL_EL1_EVNTEN;
+ 	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
+@@ -2685,7 +2794,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ 	 * If the SOC supports it (and it isn't broken), enable
+ 	 * EL0 access to the timebase registers.
+ 	 */
+-	if (user_timebase_type() != USER_TIMEBASE_NONE) {
++	if (user_timebase_type() != USER_TIMEBASE_NONE && !hakios_timebase_24) {
+ 		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
+ 	}
+ 
+@@ -2708,11 +2817,19 @@ _enable_virtual_timer(void)
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
+ 	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
++#if defined(APPLE_ARM64_ARCH_FAMILY)
+ 	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+ 	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
+ #if HAS_APPLE_GENERIC_TIMER
+ 	__builtin_arm_wsr64("S3_1_C15_C13_4", CNTP_CTL_EL0_IMASKED);
+ #endif
++#else
++	/*
++	 * When running at EL1 under a third-party hypervisor (e.g. Qualcomm's),
++	 * the EL1 physical timer registers are trapped and the access faults.
++	 * The guest only owns the virtual timer.
++	 */
++#endif
+ }
+ 
+ void
+@@ -2762,6 +2879,9 @@ wfe_timeout_configure(void)
+ 		events_per_sec = USEC_PER_SEC;
+ 	}
+ 	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
++	if (hakios_timebase_24) {
++		ticks_per_sec = gPEClockFrequencyInfo.dec_clock_rate_hz;   /* the event stream watches the counter's own bits */
++	}
+ 	ticks_per_event = ticks_per_sec / events_per_sec;
+ 
+ 	/* Bit index of next power of two greater than ticks_per_event */
+@@ -3394,6 +3514,17 @@ ml_unsafe_kernel_text_init(void)
+ 	    size == sizeof(int)) {
+ 		_unsafe_kernel_text_initialized = true;
+ 		_unsafe_kernel_text = (0 == *(const int *)value);
++	} else {
++		/*
++		 * hakios: the non-Apple bring-up board has no iBoot to write
++		 * "kernel-ctrr-to-be-enabled", and it performs no CTRR/AMCC kernel-text
++		 * lockdown (osfmk amcc_rorgn is disabled for this board).  Kernel text is
++		 * therefore genuinely unprotected, so mark the subsystem initialized and
++		 * report the text as unsafe, instead of leaving the flag false and tripping
++		 * the assert in ml_unsafe_kernel_text() during bsd_init.
++		 */
++		_unsafe_kernel_text_initialized = true;
++		_unsafe_kernel_text = true;
+ 	}
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_FIRST, ml_unsafe_kernel_text_init);
+diff --git a/osfmk/arm64/machine_routines_asm.h b/osfmk/arm64/machine_routines_asm.h
+--- a/osfmk/arm64/machine_routines_asm.h
++++ b/osfmk/arm64/machine_routines_asm.h
+@@ -130,7 +130,7 @@
+  * diversifier (input): The diversifier constant to blend with \address.
+  */
+ .macro AUTDA_DIVERSIFIED value, address, diversifier
+-#if __has_feature(ptrauth_calls)
++#if __has_feature(ptrauth_calls) && !XNU_PTRAUTH_DATA_PTRS_PLAIN
+ 	/* Blend */
+ 	movk		\address, \diversifier, lsl #48
+ 	autda		\value, \address
+@@ -142,7 +142,12 @@
+ 	brk		#BRK_AUTDA_FAILURE
+ Lautda_ok_\@:
+ #endif /* !__ARM_ARCH_8_6__ */
+-#endif /* __has_feature(ptrauth_calls) */
++#endif /* __has_feature(ptrauth_calls) && !XNU_PTRAUTH_DATA_PTRS_PLAIN */
++	/*
++	 * hakios: when data pointers are left plain (XNU_PTRAUTH_DATA_PTRS_PLAIN), the field was
++	 * stored unsigned by the C side, so \value already holds the final pointer and no autda is
++	 * emitted.  \address is still clobbered as documented.
++	 */
+ .endmacro
+ 
+ /**
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -93,6 +93,23 @@ Lcre_start_\@:
+ 
+ #if defined(HAS_APPLE_PAC)
+ 
++#if HAS_STD_PAC
++/*
++ * The kernel's five pointer authentication keys: APIAKey, APIBKey, APDAKey, APDBKey, APGAKey, 128
++ * bits each.  The boot loader fills this section before it starts the kernel (it has to: it signs
++ * the kernel image's pointers with the same keys), and PAC_INIT_KEY_STATE (pac_std_asm.h) loads
++ * them into the key registers on every CPU.  In a section of its own so that the loader finds it
++ * without symbols.
++ */
++	.section __DATA,__pac_keys
++	.align 4
++	.globl EXT(pac_std_keys)
++LEXT(pac_std_keys)
++	.space 16 * 5, 0
++
++	.text
++#endif /* HAS_STD_PAC */
++
+ 
+ .macro LOAD_CPU_JOP_KEY	dst, tmp
+ 	mrs		\tmp, TPIDR_EL1
+@@ -115,6 +132,20 @@ LEXT(ml_enable_user_jop_key)
+ 	cbnz		x0, .
+ 	LOAD_CPU_JOP_KEY x0, x1
+ 	ret
++#elif HAS_STD_PAC
++	/*
++	 * A caller (pmap_sign_user_ptr, pmap_auth_user_ptr) needs to sign or authenticate a user
++	 * pointer at EL1, which standard ARM can only do with the process's own A keys in the key
++	 * registers.  It runs with interrupts disabled and makes no indirect call in between, so
++	 * the user keys can stay there until ml_disable_user_jop_key() puts the kernel's back.
++	 * Nothing has to be handed back: the kernel's keys are in pac_std_keys.
++	 */
++	adrp	x8, EXT(pac_std_keys)@page
++	add	x8, x8, EXT(pac_std_keys)@pageoff
++	PAC_STD_LOAD_A_KEYS x8, x0, x1, x2, x3, x4, x5, x6
++	isb	sy
++	mov	x0, #0
++	ret
+ #endif /* HAS_PARAVIRTUALIZED_PAC */
+ 
+ /*
+@@ -131,6 +162,12 @@ LEXT(ml_disable_user_jop_key)
+ 	hvc		#0
+ 	cbnz		x0, .
+ 	ret
++#elif HAS_STD_PAC
++	adrp	x8, EXT(pac_std_keys)@page
++	add	x8, x8, EXT(pac_std_keys)@pageoff
++	PAC_STD_LOAD_KEYS x8, x0, x1
++	isb	sy
++	ret
+ #endif /* HAS_PARAVIRTUALIZED_PAC */
+ 
+ #endif /* defined(HAS_APPLE_PAC) */
+diff --git a/osfmk/arm64/pac_asm.h b/osfmk/arm64/pac_asm.h
+--- a/osfmk/arm64/pac_asm.h
++++ b/osfmk/arm64/pac_asm.h
+@@ -43,6 +43,15 @@
+ 
+ #if defined(HAS_APPLE_PAC)
+ 
++#if HAS_STD_PAC
++/*
++ * The architectural keys of a standard ARMv8.3 CPU: these are programmed and switched by the
++ * kernel itself, see pac_std_asm.h.  The macros that follow in this file describe Apple's
++ * implementation and are not used there.
++ */
++#include "pac_std_asm.h"
++#endif /* HAS_STD_PAC */
++
+ 
+ /* BEGIN IGNORE CODESTYLE */
+ 
+@@ -96,6 +105,7 @@
+  *   new_jop_key - process's jop_pid
+  *   tmp - scratch register
+  */
++#if !HAS_STD_PAC
+ .macro SET_JOP_KEY_REGISTERS	new_jop_key, tmp
+ #if HAS_PARAVIRTUALIZED_PAC
+ 	SAVE_SMCCC_CLOBBERED_REGISTERS
+@@ -160,6 +170,7 @@
+ 	cbnz		x0, .
+ #endif /* HAS_PARAVIRTUALIZED_PAC */
+ .endmacro
++#endif /* !HAS_STD_PAC */
+ 
+ /*
+  * For pacga diversification we always put the tag type in the
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -80,6 +80,19 @@
+ #include <pexpert/arm/board_config.h>
+ #endif
+ 
++/*
++ * hakios/HAS_STD_PAC: mirror libkern/os/base.h's XNU_PTRAUTH_DATA_PTRS_PLAIN here so the
++ * assembler sees it too.  machine_routines_asm.h includes this header but NOT base.h, and the
++ * data-pointer auth macros (AUTDA_DIVERSIFIED etc.) must be gated on the exact same condition
++ * the C field qualifiers (XNU_PTRAUTH_SIGNED_PTR) are, or asm will autda a field the C side
++ * stored plain -> FPAC.  On this arm64e tree data pointers are left unsigned (the plain Mach-O
++ * loader has no keys to sign chained data fixups with); only code pointers / return addresses
++ * and the pacga state hash are authenticated.
++ */
++#if defined(__arm64e__) && !defined(XNU_PTRAUTH_SIGNED_DATA_PTRS) && !defined(XNU_PTRAUTH_DATA_PTRS_PLAIN)
++#define XNU_PTRAUTH_DATA_PTRS_PLAIN 1
++#endif
++
+ #if !CONFIG_SPTM
+ /*
+  * Processor registers for ARM
+@@ -251,6 +264,12 @@
+ /* D-Cache. */
+ #define MMU_CLINE   6
+ 
++#elif defined (BCM2837)
++
++/* Generic ARMv8.2+/ARMv9 (Cortex-A, QEMU virt): 64-byte cache lines. */
++#define MMU_I_CLINE 6
++#define MMU_CLINE   6
++
+ #else
+ #error processor not supported
+ #endif
+@@ -609,7 +628,21 @@
+ 
+ #define SCTLR_RESERVED     ((3ULL << 28) | (1ULL << 20))
+ #if defined(HAS_APPLE_PAC)
+-
++#if HAS_STD_PAC
++/*
++ * Standard ARMv8.3 SCTLR_EL1.  EnIA, EnIB, EnDA and EnDB enable the signing instructions that use
++ * the A and B keys for EL0 and EL1 alike (with a bit clear, the instruction executes as a NOP and
++ * authentication always passes, which is how the kernel boots before it has keys).  The positions
++ * are architectural (ARM DDI 0487): EnIA 31, EnIB 30, EnDA 27, EnDB 13.  Bits 29:28 are LSMAOE and
++ * nTLSMD (RES1, set by SCTLR_RESERVED) -- not PAC enables; the loader's pac_enable() must set the
++ * same four bits, or it signs with a data key the kernel never actually enabled.
++ */
++#define SCTLR_PACIA_ENABLED_SHIFT 31
++#define SCTLR_PACIA_ENABLED       (1ULL << SCTLR_PACIA_ENABLED_SHIFT)
++#define SCTLR_PACIB_ENABLED       (1ULL << 30)
++#define SCTLR_PACDA_ENABLED       (1ULL << 27)
++#define SCTLR_PACDB_ENABLED       (1ULL << 13)
++#else /* HAS_STD_PAC */
+ // 31    PACIA_ENABLED AddPACIA and AuthIA functions enabled
+ #define SCTLR_PACIA_ENABLED_SHIFT 31
+ #define SCTLR_PACIA_ENABLED       (1ULL << SCTLR_PACIA_ENABLED_SHIFT)
+@@ -620,6 +653,7 @@
+ #define SCTLR_PACDA_ENABLED       (1ULL << 27)
+ // 13    PACDB_ENABLED  AddPACDB and AuthDB functions enabled
+ #define SCTLR_PACDB_ENABLED       (1ULL << 13)
++#endif /* HAS_STD_PAC */
+ 
+ #define SCTLR_PAC_KEYS_ENABLED    (SCTLR_PACIA_ENABLED | SCTLR_PACIB_ENABLED | SCTLR_PACDA_ENABLED | SCTLR_PACDB_ENABLED)
+ #endif /* defined(HAS_APPLE_PAC) */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -43,6 +43,7 @@
+ #include <kern/restartable.h>
+ #include <kern/socd_client.h>
+ #include <kern/task.h>
++#include <kern/backtrace.h>
+ #include <kern/thread.h>
+ #include <kern/zalloc_internal.h>
+ #include <mach/exception.h>
+@@ -168,6 +169,7 @@ static void handle_bti_fail(arm_saved_state_t *state, uint64_t esr);
+ extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, bool);
+ 
+ static void handle_uncategorized(arm_saved_state_t *);
++extern bool hakios_a64emu(arm_context_t *context);
+ 
+ static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
+ 
+@@ -766,6 +768,8 @@ is_platform_error(uint64_t esr)
+ 	       is_table_walk_error(fault_code);
+ }
+ 
++extern void loader_log_line(const char *line);
++
+ void
+ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
+ {
+@@ -804,6 +808,23 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ #endif
+ 	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
+ 
++	if (is_user && class != ESR_EC_SVC_64) {
++		/* hakios: the first user-mode faults, on one line each, before they become signals */
++		static uint32_t hk_user_faults;
++		if (hk_user_faults++ < 16) {
++			char line[200];
++			uint64_t ia = 0, ga = 0;
++#if HAS_STD_PAC        /* hakios: no key registers on an ARMv8.2 core */
++			__asm__ volatile ("mrs %0, APIAKeyLo_EL1" : "=r" (ia));
++			__asm__ volatile ("mrs %0, APGAKeyLo_EL1" : "=r" (ga));
++#endif
++			snprintf(line, sizeof(line), "hakios: user exception esr=0x%llx far=0x%lx pc=0x%llx lr=0x%llx sp=0x%llx ia key %s\n",
++			    esr, far, get_saved_state_pc(state), get_saved_state_lr(state), get_saved_state_sp(state), ia ? "set" : "zero");
++			loader_log_line(line);
++			(void)ga;
++		}
++	}
++
+ #if CONFIG_SPTM
+ 	// Lockdown should only be initiated for kernel exceptions
+ 	assert(!(is_user && did_initiate_panic_lockdown));
+@@ -1010,6 +1031,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 			break;
+ 		}
+ #endif /* CONFIG_XNUPOST */
++		/* hakios: arm64e instructions this ARMv8.2 core lacks (osfmk/arm64/a64emu.c) */
++		if (is_user && hakios_a64emu(context)) {
++			break;
++		}
+ 		handle_uncategorized(&context->ss);
+ 		break;
+ 
+@@ -2001,6 +2026,30 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+ 			panic("vm_fault() KERN_FAILURE from user fault on thread %p", thread);
+ 		}
+ 
++		/*
++		 * hakios: a fault that becomes SIGBUS (anything but an address with nothing there), said with
++		 * its kern_return_t -- an I/O error of a pager, a protection or a code-signing failure all
++		 * reach the process as the same signal. The first 64, then one in 256.
++		 */
++		if (result != KERN_INVALID_ADDRESS) {
++			static uint32_t hk_bus;
++			uint32_t n = os_atomic_inc_orig(&hk_bus, relaxed);
++
++			if (n < 64 || (n % 256) == 0) {
++				struct proc *hk_p = current_proc();
++
++				printf("hakios: fault %u: %s[%d] addr 0x%lx type %x: kr %d (%s), pc 0x%llx\n", n,
++				    hk_p != NULL ? proc_best_name(hk_p) : "?", hk_p != NULL ? proc_pid(hk_p) : -1,
++				    (unsigned long)fault_addr, (unsigned)fault_type, result,
++				    result == KERN_MEMORY_ERROR ? "memory error: the pager failed" :
++				    result == KERN_PROTECTION_FAILURE ? "protection" :
++				    result == KERN_CODESIGN_ERROR ? "code signing" :
++				    result == KERN_MEMORY_FAILURE ? "memory failure" : "other",
++				    get_saved_state_pc(state));
++				extern void hakios_crash_say(const char *what, uint64_t value);
++				hakios_crash_say("fault at", (uint64_t)fault_addr);
++			}
++		}
+ 		codes[0] = result;
+ 	} else if (is_alignment_fault(fault_code)) {
+ 		kern_return_t vmfkr = KERN_SUCCESS;
+@@ -2708,6 +2757,31 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
+ 				}
+ 			}
+ 
++			/*
++			 * hakios: a copyin or copyout that becomes EFAULT, said unless nothing is at the address
++			 */
++			if (result != KERN_INVALID_ADDRESS && (fault_addr & TTBR_SELECTOR) == 0) {
++				static uint32_t hk_ef;
++				uint32_t n = os_atomic_inc_orig(&hk_ef, relaxed);
++
++				if (n < 64 || (n % 256) == 0) {
++					uintptr_t bt[10] = { 0 };
++					struct backtrace_control ctl = BTCTL_INIT;
++
++					ctl.btc_frame_addr = (uintptr_t)saved_state64(state)->fp;
++					unsigned int nf = backtrace(bt, 10, &ctl, NULL);
++
++					printf("hakios: copy fault %u: %s addr 0x%lx type %x esr 0x%llx: kr %d, preemption %d, pc 0x%lx from"
++					    " 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx\n", n, proc_best_name(current_proc()),
++					    (unsigned long)fault_addr, (unsigned)fault_type, esr, result, get_preemption_level(),
++					    (unsigned long)VM_KERNEL_UNSLIDE(get_saved_state_pc(state)), (unsigned long)VM_KERNEL_UNSLIDE(bt[0]),
++					    (unsigned long)VM_KERNEL_UNSLIDE(bt[1]), (unsigned long)VM_KERNEL_UNSLIDE(bt[2]),
++					    (unsigned long)VM_KERNEL_UNSLIDE(bt[3]), (unsigned long)VM_KERNEL_UNSLIDE(bt[4]),
++					    (unsigned long)VM_KERNEL_UNSLIDE(bt[5]), (unsigned long)VM_KERNEL_UNSLIDE(bt[6]),
++					    (unsigned long)VM_KERNEL_UNSLIDE(bt[7]));
++					(void)nf;
++				}
++			}
+ 			/*
+ 			 *  If we have a recover handler, invoke it now.
+ 			 */
+@@ -2989,7 +3063,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
+ 	uint32_t                   instr     = 0;
+ 
+ 	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
+-		panic("ESR (0x%llx) for SIMD trap from userland, actually came from kernel?", esr);
++		uint64_t hk_cpacr;
++		__asm__ volatile ("mrs %0, cpacr_el1" : "=r" (hk_cpacr));
++		panic("ESR (0x%llx) for SIMD trap from userland, actually came from kernel? pc 0x%llx lr 0x%llx cpacr 0x%llx cpu %d",
++		    esr, get_saved_state_pc(state), get_saved_state_lr(state), hk_cpacr, cpu_number());
+ 	}
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+@@ -3236,12 +3313,23 @@ sleh_interrupt_handler_epilogue(void)
+ 	recount_leave_interrupt();
+ }
+ 
++extern void loader_log_line(const char *line);
++
+ void
+ sleh_invalid_stack(arm_context_t *context, uint64_t esr __unused, vm_offset_t far __unused)
+ {
+ 	thread_t thread = current_thread();
+ 	vm_offset_t kernel_stack_bottom, sp;
+ 
++	{
++		/* hakios: the panic text below gets cut short this early; the syndrome first, on one line */
++		char line[200];
++		snprintf(line, sizeof(line), "hakios: early exception esr=0x%llx far=0x%lx pc=0x%llx x20=0x%llx x21=0x%llx\n",
++		    esr, far, get_saved_state_pc(&context->ss), get_saved_state_reg(&context->ss, 20),
++		    get_saved_state_reg(&context->ss, 21));
++		loader_log_line(line);
++	}
++
+ 	sp = get_saved_state_sp(&context->ss);
+ 	vm_offset_t kstackptr = (vm_offset_t)thread->machine.kstackptr;
+ 	kernel_stack_bottom = round_page(kstackptr) - KERNEL_STACK_SIZE;
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -126,6 +126,77 @@ LEXT(LowResetVectorBase)
+ 	.globl EXT(reset_vector)
+ LEXT(reset_vector)
+ 	// Preserve x0 for start_first_cpu, if called
++#if defined(GENERIC_PSCI_SMP)
++	/*
++	 * A core that the firmware has just started for us (PSCI CPU_ON, see
++	 * psci_smp.c) has no vectors at all, and under a third-party hypervisor
++	 * even the OS lock write can trap: vectors first. Not the boot
++	 * processor's early ones, which hand the exception to the boot loader:
++	 * that is not for this core to do.
++	 */
++	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
++	/*
++	 * hakios: with no hypervisor (Pixel 8 since its EL2 monitor went, monitor.md M5) the firmware starts a core at
++	 * EL2, on a CPU_ON as on every wake from a CPU_SUSPEND power-down. EL2 is given up at once, as that phone's boot
++	 * shim (WinOnP8 bootshim.S) does on the first core: no stage 2, no trap, nothing resident; then EL1, MMU off.
++	 */
++	mrs		x0, CurrentEL
++	cmp		x0, #(2 << 2)
++	b.ne	Lsecondary_at_el1
++	mov		x0, #(1 << 31)						// HCR_EL2: RW (first: E2H off gives the rest its layout)
++	orr		x0, x0, #(3 << 40)					// APK, API: no trap on pointer authentication
++	msr		HCR_EL2, x0
++	isb
++	msr		VTTBR_EL2, xzr						// VMID 0 on every core, for the broadcast TLB invalidations
++	mrs		x0, MIDR_EL1
++	msr		VPIDR_EL2, x0
++	mrs		x0, MPIDR_EL1
++	msr		VMPIDR_EL2, x0
++	mov		x0, #0x32ff							// CPTR_EL2: RES1 bits, no trap on FP, SIMD, SVE
++	msr		CPTR_EL2, x0
++	isb
++	mrs		x0, ID_AA64PFR0_EL1
++	ubfx	x0, x0, #32, #4						// (SVE)
++	cbz		x0, 1f
++	mov		x0, #0xf
++	msr		S3_4_C1_C2_0, x0					// ZCR_EL2
++1:
++	msr		HSTR_EL2, xzr
++	mrs		x0, PMCR_EL0
++	ubfx	x0, x0, #11, #5
++	msr		MDCR_EL2, x0						// HPMN = PMCR_EL0.N: every counter is EL1's
++	mov		x0, #3
++	msr		CNTHCTL_EL2, x0						// the physical counter and timer are EL1's
++	msr		CNTVOFF_EL2, xzr
++	msr		S3_4_C14_C2_1, xzr					// CNTHP_CTL_EL2
++	mov		x0, #0xf
++	msr		S3_4_C12_C9_5, x0					// ICC_SRE_EL2
++	isb
++	msr		S3_4_C12_C11_0, xzr					// ICH_HCR_EL2
++	MOV64	x0, 0x30D00800
++	msr		SCTLR_EL1, x0
++	isb
++	tlbi	alle1
++	dsb		sy
++	adr		x0, Lsecondary_at_el1
++	msr		ELR_EL2, x0
++	mov		x0, #0x3c5							// EL1h, DAIF masked
++	msr		SPSR_EL2, x0
++	isb
++	eret
++Lsecondary_at_el1:
++	adrp	x0, EXT(LowSecondaryExceptionVectorBase)@page
++	add		x0, x0, EXT(LowSecondaryExceptionVectorBase)@pageoff
++	msr		VBAR_EL1, x0
++	isb
++	// The MMU and the caches are off, says PSCI; of the rest of SCTLR it
++	// says nothing. Only the bits that must be set, until common_start.
++	MOV64	x0, 0x30D00800
++	msr		SCTLR_EL1, x0
++	isb
++	// Unlock the core for debugging
++	msr		OSLAR_EL1, xzr
++#else /* defined(GENERIC_PSCI_SMP) */
+ 	// Unlock the core for debugging
+ 	msr		OSLAR_EL1, xzr
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+@@ -136,6 +207,7 @@ LEXT(reset_vector)
+ 	add     x0, x0, EXT(LowExceptionVectorBase)@pageoff
+ 	msr     VBAR_EL1, x0
+ #endif
++#endif /* defined(GENERIC_PSCI_SMP) */
+ 
+ 
+ 
+@@ -143,8 +215,10 @@ LEXT(reset_vector)
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
+-	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
++#if HAS_CLUSTER || defined(GENERIC_PSCI_SMP)
++	// (generic boards: some number their cores in Affinity1 and leave Affinity0 at zero;
++	// a cpu data's phys id is both fields, as the device tree's "reg" has them)
++	and		x0, x15, #0xFFFFFF					// CPU number in Affinity0, cluster ID in Affinity1 and 2
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+ #endif
+@@ -243,40 +317,175 @@ LEXT(_start)
+ 	.global	EXT(LowExceptionVectorBase)
+ LEXT(LowExceptionVectorBase)
+ 	/* EL1 SP 0 */
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	/* EL1 SP1 */
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	/* EL0 64 */
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	/* EL0 32 */
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
+ 	.align	7
+-	b		.
++	b		Lloader_early_exception
++
++/*
++ * Early-boot exceptions used to spin here. When the XNU loader has patched
++ * the address of its return stub into the slot below, report the exception
++ * to it instead (see osfmk/arm64/loader_return.c):
++ *   x0/x1 = PA/length of the captured kernel log, x2 = 1 (early exception),
++ *   x3 = ESR, x4 = ELR, x5 = FAR, x6 = LR, x7 = SP
++ * This vector is only installed while VBAR holds a physical address, so
++ * PC-relative addressing yields physical addresses, MMU on (V=P) or off.
++ */
++	.align	3
++Lloader_early_exception:
++	mov		x6, lr
++	mov		x7, sp
++	mrs		x3, ESR_EL1
++	mrs		x4, ELR_EL1
++	mrs		x5, FAR_EL1
++	adrp	x0, EXT(loader_log)@page
++	add		x0, x0, EXT(loader_log)@pageoff
++	adrp	x1, EXT(loader_log_len)@page
++	add		x1, x1, EXT(loader_log_len)@pageoff
++	ldr		w1, [x1]
++	// Write the log back to RAM: cached copies are lost once the MMU is off
++	mov		x9, x0
++	add		x10, x0, x1
++1:
++	dc		cvac, x9
++	add		x9, x9, #64
++	cmp		x9, x10
++	b.lo	1b
++	dsb		sy
++	mov		x2, #1
++	mrs		x9, SCTLR_EL1
++	bic		x9, x9, #1
++	msr		SCTLR_EL1, x9
++	isb
++	adr		x9, Lloader_stub_slot
++	ldr		x9, [x9, #8]
++	cbz		x9, .
++	br		x9
++	.align	3
++	.globl EXT(loader_stub_slot)
++LEXT(loader_stub_slot)
++Lloader_stub_slot:
++	.ascii	"XNULDRST"				// magic the loader searches for
++	.quad	0						// PA of the loader's return stub
++	.quad	0						// checkpoint number to stop at (0 = none)
++	.quad	0						// (physical - virtual) offset of the static kernel image
++
++#if defined(GENERIC_PSCI_SMP)
++/*
++ * The same for a core other than the boot processor, from its first
++ * instruction (reset_vector) until common_start gives it the kernel's
++ * vectors. The boot loader is not this core's to return to; it leaves a note
++ * of what happened where the processor that is waiting for it looks
++ * (psci_smp_start_cpu()) and switches itself off again.
++ *
++ * VBAR holds a physical address here too, so the note is addressed
++ * physically; the store goes straight to memory when the MMU is still off,
++ * and is sent there when it is not.
++ */
++	.align	11
++	.globl EXT(LowSecondaryExceptionVectorBase)
++LEXT(LowSecondaryExceptionVectorBase)
++	/* EL1 SP 0 */
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	/* EL1 SP1 */
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	/* EL0 64 */
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	/* EL0 32 */
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++	.align	7
++	b		Lsecondary_early_exception
++
++	.align	3
++Lsecondary_early_exception:
++	// struct psci_smp_start_fault: { valid, MPIDR, ESR, ELR, FAR, LR, SP }
++	adrp	x9, EXT(psci_smp_start_fault)@page
++	add		x9, x9, EXT(psci_smp_start_fault)@pageoff
++	mrs		x10, MPIDR_EL1
++	str		x10, [x9, #8]
++	mrs		x10, ESR_EL1
++	str		x10, [x9, #16]
++	mrs		x10, ELR_EL1
++	str		x10, [x9, #24]
++	mrs		x10, FAR_EL1
++	str		x10, [x9, #32]
++	str		lr, [x9, #40]
++	mov		x10, sp
++	str		x10, [x9, #48]
++	mov		x10, #1
++	str		x10, [x9]
++	dc		cvac, x9
++	dsb		sy
++	// PSCI CPU_OFF, by the firmware's calling convention (psci_smp_hvc)
++	adrp	x9, EXT(psci_smp_hvc)@page
++	add		x9, x9, EXT(psci_smp_hvc)@pageoff
++	ldr		w9, [x9]
++	mov		x0, #0x0002
++	movk	x0, #0x8400, lsl #16
++	cbnz	w9, 1f
++	smc		#0
++	b		2f
++1:
++	hvc		#0
++2:
++	wfi											// it does not return; if it does, stay here
++	b		2b
++#endif /* defined(GENERIC_PSCI_SMP) */
+ 	.align 12, 0
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+@@ -463,22 +672,51 @@ start_cpu:
+  * Cold boot init routine.  Called from __start
+  *   x0 - Boot args
+  */
++/*
++ * LOADER_CHECKPOINT n
++ *   Bring-up aid: if the loader asked to stop at checkpoint n, return to it
++ *   right here (reason 2, code n). Usable while executing at physical
++ *   addresses, MMU off or on (V=P). Clobbers x0-x3, x9-x11.
++ */
++.macro LOADER_CHECKPOINT
++	adrp	x9, EXT(loader_stub_slot)@page
++	add		x9, x9, EXT(loader_stub_slot)@pageoff
++	ldr		x10, [x9, #16]
++	cmp		x10, #$0
++	b.ne	1f
++	mov		x0, #0
++	mov		x1, #0
++	mov		x2, #2
++	mov		x3, #$0
++	mrs		x11, SCTLR_EL1
++	bic		x11, x11, #1
++	msr		SCTLR_EL1, x11
++	isb
++	ldr		x9, [x9, #8]
++	br		x9
++1:
++.endmacro
++
+ 	.align 2
+ 	.globl EXT(start_first_cpu)
+ LEXT(start_first_cpu)
+ 
+-	// Unlock the core for debugging
+-	msr		OSLAR_EL1, xzr
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+ 
+ 	mov		x20, x0
+ 	mov		x21, #0
++	LOADER_CHECKPOINT 1
+ 
+-	// Set low reset vector before attempting any loads
++	// Set low reset vector before attempting anything that might trap
++	// (under a third-party hypervisor even the OS lock write below can).
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+ 	MSR_VBAR_EL1_X0
+ 
++	// Unlock the core for debugging
++	msr		OSLAR_EL1, xzr
++	LOADER_CHECKPOINT 2
++
+ 
+ 	// Get the kernel memory parameters from the boot args
+ 	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
+@@ -623,6 +861,7 @@ Lkernelcache_base_found:
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
++	LOADER_CHECKPOINT 3
+ 
+ 	b		common_start
+ 
+@@ -743,10 +982,11 @@ common_start:
+ 1:
+ 	MSR_VBAR_EL1_X0
+ 
+-#if HAS_APPLE_PAC
++#if HAS_APPLE_PAC && !HAS_STD_PAC
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+-#endif /* HAS_APPLE_PAC */
++#endif /* HAS_APPLE_PAC && !HAS_STD_PAC */
+ 
++	LOADER_CHECKPOINT 7		// hakios: reached common_start, about to enable the MMU
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+@@ -757,6 +997,7 @@ common_start:
+ 	cmp		x0, x1
+ 	bne		.
+ #endif /* !VMAPPLE */
++	LOADER_CHECKPOINT 8		// hakios: MMU enabled and SCTLR read-back matched
+ 
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
+@@ -773,6 +1014,40 @@ common_start:
+ 	// Clear thread pointer
+ 	msr		TPIDR_EL1, xzr						// Set thread register
+ 
++#if HAS_STD_PAC
++	/*
++	 * The kernel's pointer authentication keys, now that the MMU is on (the key block is
++	 * addressed by its virtual address) and SCTLR_EL1 has enabled the signing instructions, and
++	 * still before the first C function: the first signed pointer the kernel makes has to be
++	 * signed with these keys.  On a secondary CPU this loads the keys the boot CPU made.
++	 */
++	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
++#endif /* HAS_STD_PAC */
++#if HAS_STD_PAC        /* hakios: no key registers on an ARMv8.2 core */
++	// hakios DIAGNOSTIC (checkpoint 9): report the key registers the kernel actually loaded, as an
++	// "early exception" (reason 1): esr=0x9d9d elr=APIAKeyLo far=APIBKeyLo lr=TCR_EL1 sp=mem IB lo.
++	adrp	x9, EXT(loader_stub_slot)@page
++	add		x9, x9, EXT(loader_stub_slot)@pageoff
++	ldr		x10, [x9, #16]
++	cmp		x10, #9
++	b.ne	1f
++	mrs		x4, APIAKeyLo_EL1
++	mrs		x5, APIBKeyLo_EL1
++	mrs		x6, TCR_EL1
++	ldr		x7, [x2, #16]
++	mov		x0, #0
++	mov		x1, #0
++	mov		x2, #1
++	mov		x3, #0x9d9d
++	mrs		x11, SCTLR_EL1
++	bic		x11, x11, #1
++	msr		SCTLR_EL1, x11
++	isb
++	ldr		x9, [x9, #8]
++	br		x9
++1:
++#endif /* HAS_STD_PAC */
++
+ 
+ #if defined(APPLE_ARM64_ARCH_FAMILY)
+ 	mrs		x12, MDSCR_EL1
+@@ -785,6 +1060,7 @@ common_start:
+ 	mrs x12, MIDR_EL1
+ 
+ 	APPLY_TUNABLES x12, x13, x14
++	LOADER_CHECKPOINT 10		// hakios: past APPLY_TUNABLES
+ 
+ #if HAS_CLUSTER && !NO_CPU_OVRD
+ 	// Unmask external IRQs if we're restarting from non-retention WFI
+@@ -813,6 +1089,7 @@ common_start:
+ 	mov	lr, x21
+ #endif
+ 
++	LOADER_CHECKPOINT 11		// hakios: about to ret into arm_init()
+ 	// Return to arm_init()
+ 	ret
+ 
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -119,6 +119,180 @@ TUNABLE(bool, allow_printf_from_interrupts_disabled_context, "nointr_consio", fa
+ #define allow_printf_from_interrupts_disabled_context false
+ #endif
+ 
++/*
++ * console_screen=1: what goes to the serial console goes to the video console too (a verbose boot shows
++ * the whole log on the screen, not only what came before the serial port was taken; hakios)
++ */
++static TUNABLE(bool, console_on_screen_too, "console_screen", false);
++
++/*
++ * ramoops=ADDRESS: the console also goes to the ramoops console zone there (Pixel 8: 0xfd3ff000, 2 MB of RAM the UEFI
++ * reserves), which a warm reset leaves alone and Linux's pstore shows: struct persistent_ram_buffer { sig, start, size }
++ * and the text, a ring once it is full. What is said before the kernel can map it waits in ramoops_early[].
++ */
++static TUNABLE(uint64_t, console_ramoops, "ramoops", 0);
++#define RAMOOPS_SIG             0x43474244u     /* "DBGC" */
++#define RAMOOPS_CRUMBS          (0x200000u - 0x1000)    /* the zone's last page: hakios_crumb() */
++#define RAMOOPS_TEXT_MAX        (RAMOOPS_CRUMBS - 12)
++static volatile uint8_t *ramoops_va;
++static char ramoops_early[32768];
++static uint32_t ramoops_early_len;
++static volatile uint32_t ramoops_busy;
++/* what the zone held when this kernel started, header included: how the last boot ended (kern.hakios.lastlog, bin/lastlog) */
++uint8_t *ramoops_last;
++
++static void
++ramoops_store(char c)
++{
++	volatile uint32_t *h = (volatile uint32_t *)ramoops_va;
++	uint32_t at, size;
++
++	if (ramoops_va == NULL) {
++		if (ramoops_early_len < sizeof(ramoops_early)) {
++			ramoops_early[ramoops_early_len++] = c;
++		}
++		return;
++	}
++	at = h[1];
++	size = h[2];
++	if (h[0] != RAMOOPS_SIG || at > RAMOOPS_TEXT_MAX || size > RAMOOPS_TEXT_MAX) {
++		h[0] = RAMOOPS_SIG;
++		at = size = 0;
++	}
++	if (at == RAMOOPS_TEXT_MAX) {
++		at = 0;
++	}
++	ramoops_va[12 + at++] = (uint8_t)c;
++	h[1] = at;
++	if (size < RAMOOPS_TEXT_MAX) {
++		h[2] = MAX(size, at);
++	}
++}
++
++/*
++ * Crumbs: where each part of the system was last, in memory a frozen chip and its watchdog's restart leave alone. A place
++ * (0-255) holds the counter (/16), and two words; written over each time, uncached. hakios_crumbs_say() prints the last
++ * boot's at start (zuma_reboot.c), the newest first: what is late there is what froze.
++ */
++void hakios_crumb(uint32_t place, uint32_t a, uint32_t b);
++void
++hakios_crumb(uint32_t place, uint32_t a, uint32_t b)
++{
++	volatile uint32_t *p;
++
++	if (ramoops_va == NULL || place > 255) {
++		return;
++	}
++	p = (volatile uint32_t *)(ramoops_va + RAMOOPS_CRUMBS + place * 16);
++	p[1] = a;
++	p[2] = b;
++	p[0] = (uint32_t)(__builtin_arm_rsr64("CNTVCT_EL0") >> 4) | 1u;
++}
++
++void hakios_crumbs_say(void);
++void
++hakios_crumbs_say(void)
++{
++	const uint32_t *c = (const uint32_t *)(ramoops_last + RAMOOPS_CRUMBS);
++	static const struct { uint8_t at, n; const char *what; } names[] = {
++		{ 0, 9, "timer, core" }, { 16, 9, "idle, core" }, { 32, 1, "camera" }, { 33, 1, "clock asked" }, { 34, 1, "clock done" },
++		{ 35, 1, "firmware message" }, { 36, 1, "GPU kick" }, { 37, 1, "GPU interrupt" }, { 38, 1, "picture shown" }, { 39, 1, "Wi-Fi" },
++	};
++	uint32_t newest = 0;
++
++	if (ramoops_last == NULL) {
++		return;
++	}
++	for (uint32_t i = 0; i < 256; i++) {
++		if (c[i * 4] != 0 && (newest == 0 || (int32_t)(c[i * 4] - newest) > 0)) {
++			newest = c[i * 4];
++		}
++	}
++	for (uint32_t k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
++		for (uint32_t i = names[k].at; i < (uint32_t)names[k].at + names[k].n; i++) {
++			if (c[i * 4] != 0) {
++				printf("crumb: %s %u: %u us before the last: %#x %#x\n", names[k].what, i - names[k].at,
++				    (uint32_t)((uint64_t)(newest - c[i * 4]) * 16 * 1000 / 24576), c[i * 4 + 1], c[i * 4 + 2]);
++			}
++		}
++	}
++}
++
++/*
++ * One writer at a time: every CPU writes to the console. Interrupts are off around it in ramoops_only; the spin is bounded
++ * so that a panic's output never waits forever.
++ */
++static void
++ramoops_putc(char c)
++{
++	static bool line_begun;
++	unsigned spins = 0;
++
++	if (c == '\r') {
++		return;
++	}
++	while (__atomic_exchange_n(&ramoops_busy, 1, __ATOMIC_ACQUIRE) != 0 && ++spins < 1000000) {
++		__asm__ volatile ("yield");
++	}
++	if (!line_begun) {
++		for (const char *tag = "xnu: "; *tag != 0; tag++) {
++			ramoops_store(*tag);
++		}
++	}
++	ramoops_store(c);
++	line_begun = c != '\n';
++	__atomic_store_n(&ramoops_busy, 0, __ATOMIC_RELEASE);
++}
++
++__startup_func
++static void
++ramoops_map(void)
++{
++	volatile uint8_t *va;
++
++	if (console_ramoops == 0) {
++		return;
++	}
++	va = (volatile uint8_t *)ml_io_map((vm_offset_t)console_ramoops, 0x200000);
++	/* (one CPU, interrupts off: nothing else writes) */
++	{
++		volatile uint64_t *zone = (volatile uint64_t *)va;
++		volatile uint32_t *h = (volatile uint32_t *)va;
++		vm_offset_t copy = 0;
++		uint32_t kept = 0;
++
++		if (kmem_alloc(kernel_map, &copy, 0x200000, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_DIAG) == KERN_SUCCESS) {
++			for (uint32_t i = 0; i < 0x200000 / 8; i++) {
++				((uint64_t *)copy)[i] = zone[i];
++			}
++			ramoops_last = (uint8_t *)copy;
++			/*
++			 * The zone begins anew with what the UEFI and the loader said of this boot, the rest zeros. (Its first letter
++			 * made small: the UEFI then starts at the front at the next boot too, and what lies behind is this boot's alone.)
++			 */
++			if (h[0] == RAMOOPS_SIG && h[2] <= 262144) {
++				kept = h[2];
++			}
++			for (uint32_t i = (12 + kept + 7) / 8; i < 0x200000 / 8; i++) {
++				zone[i] = 0;
++			}
++			for (uint32_t i = 12 + kept; i % 8 != 0; i++) {
++				va[i] = 0;
++			}
++			h[0] = RAMOOPS_SIG;
++			h[1] = h[2] = kept;
++			if (kept != 0) {
++				va[12] = 'u';
++			}
++		}
++	}
++	ramoops_va = va;
++	for (uint32_t i = 0; i < ramoops_early_len; i++) {
++		ramoops_store(ramoops_early[i]);
++	}
++}
++STARTUP(ZALLOC, STARTUP_RANK_LAST, ramoops_map);
++
+ SECURITY_READ_ONLY_EARLY(struct console_ops) cons_ops[] = {
+ 	{
+ 		.putc = serial_putc_options, .getc = _serial_getc,
+@@ -261,6 +435,28 @@ _cnputc(char c, bool poll)
+ 	}
+ 
+ 	cons_ops[idx].putc(c, poll);
++	if (console_ramoops != 0) {
++		ramoops_putc(c);
++	}
++	/* hakios: the console on the screen as well as on the serial port (QEMU: a log to read, a screen to look at) */
++	if (idx == SERIAL_CONS_OPS && console_on_screen_too) {
++		vcputc_options(c, poll);
++	}
++}
++
++/* hakios: with the console off (no -v, once the boot is far enough), ramoops= still gets every line */
++static inline bool
++ramoops_only(const char *c, int size)
++{
++	if (console_ramoops == 0) {
++		return false;
++	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	while (size-- > 0) {
++		ramoops_putc(*c++);
++	}
++	ml_set_interrupts_enabled(istate);
++	return true;
+ }
+ 
+ /**
+@@ -279,6 +475,7 @@ static inline void
+ _cnputs(char *c, int size, bool poll)
+ {
+ 	if (disableConsoleOutput) {
++		(void)ramoops_only(c, size);
+ 		return;
+ 	}
+ 
+@@ -524,6 +721,7 @@ void
+ console_write(char *str, int size)
+ {
+ 	if (disableConsoleOutput) {
++		(void)ramoops_only(str, size);
+ 		return;
+ 	}
+ 
+@@ -609,6 +807,7 @@ void
+ console_write_unbuffered(char c)
+ {
+ 	if (disableConsoleOutput) {
++		(void)ramoops_only(&c, 1);
+ 		return;
+ 	}
+ 
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2793,6 +2793,8 @@ vc_initialize(__unused struct vc_info * vinfo_p)
+ 	}
+ }
+ 
++extern void loader_checkpoint(uint64_t n);
++
+ void
+ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ {
+@@ -2801,6 +2803,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 	boolean_t graphics_now;
+ 	uint32_t delay;
+ 
++	loader_checkpoint(56);   /* hakios: entered initialize_screen */
+ 	if (boot_vinfo) {
+ 		struct vc_info new_vinfo = vinfo;
+ 		boolean_t makeMapping = FALSE;
+@@ -2847,6 +2850,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ #ifndef __LP64__
+ 			new_vinfo.v_physaddr |= (((uint64_t) boot_vinfo->v_baseAddrHigh) << 32);
+ #endif
++			loader_checkpoint(57);   /* hakios: about to kprintf the framebuffer */
+ 			kprintf("initialize_screen: b=%08llX, w=%08X, h=%08X, r=%08X, d=%08X\n",                  /* (BRINGUP) */
+ 			    new_vinfo.v_physaddr, new_vinfo.v_width, new_vinfo.v_height, new_vinfo.v_rowbytes, new_vinfo.v_type);       /* (BRINGUP) */
+ 		}
+@@ -2860,8 +2864,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 			gc_acquired = TRUE;
+ 		} else {
+ 			if (makeMapping) {
+-#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM
++#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM || defined(BCM2837)
+ 				/*
++				 * (Generic ARM boards too: scrolling reads the framebuffer
++				 * back, and as device memory that is one bus access per
++				 * word - seconds per line on a phone-sized screen.)
++				 *
+ 				 * Framebuffers would normally use VM_WIMG_RT, which
+ 				 * io_map doesn't support.  However this buffer is set up
+ 				 * by the bootloader and doesn't require D$ cleaning, so
+@@ -2877,7 +2885,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 				} else {
+ 					newMapSize = (unsigned int) round_page(new_vinfo.v_height * new_vinfo.v_rowbytes);                      /* Remember size */
+ 				}
++				loader_checkpoint(53);   /* hakios: about to map the framebuffer */
+ 				newVideoVirt = ml_io_map_unmappable((vm_map_offset_t)new_vinfo.v_physaddr, newMapSize, flags);   /* Allocate address space for framebuffer */
++				loader_checkpoint(54);   /* hakios: framebuffer mapped */
+ 			}
+ 			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
+ 		}
+@@ -2927,6 +2937,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 			gc_ops.show_cursor  = vc_reverse_cursor;
+ 			gc_ops.update_color = vc_update_color;
+ 			gc_initialize(&vinfo);
++			loader_checkpoint(55);   /* hakios: past gc_initialize */
+ 		}
+ 	}
+ 
+diff --git a/osfmk/corecrypto/ccsha256_di.c b/osfmk/corecrypto/ccsha256_di.c
+--- a/osfmk/corecrypto/ccsha256_di.c
++++ b/osfmk/corecrypto/ccsha256_di.c
+@@ -38,6 +38,32 @@
+ #include "cc_runtime_config.h"
+ #include "fipspost_trace.h"
+ 
++#if defined(__arm64__)
++/*
++ * The processors' own SHA-256 instructions (sha256_compress_arm64.s, until now for hibernation only). The kernel hashes every page
++ * of code it takes in, for its signature: in C that was a tenth of SpringBoard's processor time at a start (2026-12-22).
++ * minicrypto's start checks it against the version in C (mc_provider.c) and goes back to that one if they differ.
++ */
++#include <corecrypto/ccdigest_priv.h>
++#include "ccdigest_internal.h"
++
++extern void AccelerateCrypto_SHA256_compress(ccdigest_state_t state, size_t nblocks, const void *data);
++extern bool ccsha256_in_c;
++bool ccsha256_in_c = false;
++
++static const struct ccdigest_info ccsha256_arm64_di = {
++	.output_size = CCSHA256_OUTPUT_SIZE,
++	.state_size = CCSHA256_STATE_SIZE,
++	.block_size = CCSHA256_BLOCK_SIZE,
++	.oid_size = ccoid_sha256_len,
++	.oid = CC_DIGEST_OID_SHA256,
++	.initial_state = ccsha256_initial_state,
++	.compress = AccelerateCrypto_SHA256_compress,
++	.final = ccdigest_final_64be,
++	.impl = CC_IMPL_SHA256_VNG_ARM,
++};
++#endif
++
+ const struct ccdigest_info *
+ ccsha256_di(void)
+ {
+@@ -64,6 +90,11 @@ ccsha256_di(void)
+ #elif CCSHA256_ARMV6M_ASM
+ 	return &ccsha256_v6m_di;
+ #else
++#if defined(__arm64__)
++	if (!ccsha256_in_c) {
++		return &ccsha256_arm64_di;
++	}
++#endif
+ 	return &ccsha256_ltc_di;
+ #endif
+ }
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -67,6 +67,18 @@ bootseed_init_bootloader(uint32_t request_size, uint8_t *dst)
+ 	uint32_t n;
+ 
+ 	n = PE_get_random_seed(dst, request_size);
++	/*
++	 * hakios: our loader hands over SHA512_DIGEST_LENGTH (64) bytes of the firmware's randomness, not
++	 * the 4 x 64 this kernel asks for on arm64. The rest repeats them, each copy marked with its offset:
++	 * the kernel's DRBG mixes all of it, and there is no more entropy than the 64 bytes either way --
++	 * what the kernel of Darwin 16.5 started from.
++	 */
++	if (n >= SEED_SIZE && n < request_size) {
++		for (uint32_t at = n; at < request_size; at++) {
++			dst[at] = dst[at % n] ^ (uint8_t)(at / n) ^ (uint8_t)(at >> 8);
++		}
++		n = request_size;
++	}
+ 	if (n < request_size) {
+ 		/*
+ 		 * Insufficient entropy is fatal.  We must fill the
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -169,6 +169,15 @@ pe_init_fiq()
+ 	__builtin_arm_wsr64("ICC_IGRPEN0_EL1", 1);
+ 	__builtin_arm_isb(ISB_SY);
+ }
++#elif defined(GENERIC_GIC_V3_IRQ)
++/* Generic boards: Group 1 IRQs through a GICv3, see osfmk/arm64/gic_v3_irq.c */
++extern void gic_v3_irq_cpu_init(void);
++
++void
++pe_init_fiq()
++{
++	gic_v3_irq_cpu_init();
++}
+ #else
+ void
+ pe_init_fiq()
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -26,6 +26,10 @@ static vm_offset_t gPESoCBasePhys;
+ static uint32_t pe_arm_init_timer(void *args);
+ 
+ 
++/* hakios: the kernel's absolute time is hakios_timebase_mul / 128 of the counter (see pe_identify_machine) */
++bool hakios_timebase_24 = false;
++uint64_t hakios_timebase_mul = 128;
++
+ /*
+  * pe_identify_machine:
+  *
+@@ -146,6 +150,37 @@ pe_identify_machine(boot_args * bootArgs)
+ 		}
+ 	}
+ 
++	/*
++	 * hakios: the timer at 24 MHz for iOS.  Every iPhone's timebase runs at 24 MHz (mach_timebase_info
++	 * 125/3), and iOS 27 is written for that: AudioToolbox, CoreHaptics, the media stack and hundreds of
++	 * other places convert host ticks with a constant 24000000.0, 1/24e6 or "* 125 / 3" rather than
++	 * asking.  This board's generic timer counts the 19.2 MHz crystal (625/12), so all of those were
++	 * off: a haptic event 10 s of host time from the synthesizer's anchor was placed 2 s away from
++	 * where it belonged (seconds late in the runs), and the lock screen's taps were gone before they
++	 * played.  The kernel therefore keeps its absolute time in 24 MHz ticks -- 5/4 of the counter,
++	 * hw + hw / 4 exactly -- programs the decrementer back in the counter's own ticks, and takes EL0's
++	 * own reads of CNTVCT/CNTPCT/CNTFRQ away (CNTKCTL_EL1) to answer them the same way in the EL0
++	 * vector (osfmk/arm64/locore.s): some 50 ns a read, 30-60 thousand reads a second right after a
++	 * boot.  gPEClockFrequencyInfo then says 24 MHz to the whole kernel; dec_clock_rate_hz keeps the
++	 * counter's own rate.
++	 *
++	 * The Pixel 8's counter runs at 24.576 MHz: 125/128.  2.4 % off showed as a microphone resampled to
++	 * 49152 Hz and as recordings that began seconds late, a second more for every 41 s since the boot.
++	 *
++	 * tb24=0: the timebase stays the counter's own (mach_timebase_info 625/12 at 19.2 MHz) and EL0 reads
++	 * the counter itself, as before; the default on these boards, 1, gives iOS an iPhone's 24 MHz.
++	 */
++	if (gPEClockFrequencyInfo.timebase_frequency_hz == 19200000 || gPEClockFrequencyInfo.timebase_frequency_hz == 24576000) {
++		uint32_t tb24 = 1;
++
++		(void)PE_parse_boot_argn("tb24", &tb24, sizeof(tb24));
++		if (tb24 != 0) {
++			hakios_timebase_24 = true;
++			hakios_timebase_mul = gPEClockFrequencyInfo.timebase_frequency_hz == 19200000 ? 160 : 125;
++			gPEClockFrequencyInfo.timebase_frequency_hz = 24000000;
++		}
++	}
++
+ 	/* Set the num / den pairs form the hz values. */
+ 	gPEClockFrequencyInfo.bus_clock_rate_num = gPEClockFrequencyInfo.bus_clock_rate_hz;
+ 	gPEClockFrequencyInfo.bus_clock_rate_den = 1;
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -125,6 +125,8 @@ pe_init_fill_buffer_from_property(DTEntry entry, const char *property_name, char
+ 	}
+ }
+ 
++extern void loader_checkpoint(uint64_t n);
++
+ static void
+ check_for_panic_log(void)
+ {
+@@ -170,7 +172,9 @@ check_for_panic_log(void)
+ 		return;
+ 	}
+ 
++	loader_checkpoint(60);   /* hakios: about to map the panic region */
+ 	gPanicBase = ml_io_map_wcomb(reg_prop[0], panic_region_length[0]);
++	loader_checkpoint(61);   /* hakios: panic region mapped */
+ 
+ 	/* Deduct the size of the panic header from the panic region size */
+ 	panic_text_len = panic_region_length[0] - sizeof(struct embedded_panic_header);
+@@ -193,6 +197,9 @@ check_for_panic_log(void)
+ 	panic_info = (struct embedded_panic_header *)gPanicBase;
+ 
+ 	/* Check if a shared memory console is running in the panic buffer */
++	uint32_t hakios_magic = panic_info->eph_magic;
++	loader_checkpoint(62);   /* hakios: read the panic region magic */
++	(void)hakios_magic;
+ 	if (panic_info->eph_magic == 'SHMC') {
+ 		panic_console_available = TRUE;
+ 		return;
+@@ -212,7 +219,15 @@ check_for_panic_log(void)
+ 
+ 	/* Clear panic region */
+ 	CleanPoC_DcacheRegion_Force(gPanicBase, gPanicSize);
+-	bzero((void *)gPanicBase, gPanicSize);
++	loader_checkpoint(63);   /* hakios: panic region cleaned to PoC */
++	/*
++	 * hakios: not bzero(): its DC ZVA faults on this mapping on Qualcomm/Gunyah (the hypervisor's stage 2
++	 * is presumably Device here), and plain stores do not.
++	 */
++	for (volatile uint64_t *p = (volatile uint64_t *)gPanicBase; p < (volatile uint64_t *)(gPanicBase + gPanicSize); p++) {
++		*p = 0;
++	}
++	loader_checkpoint(64);   /* hakios: panic region zeroed */
+ }
+ 
+ int
+diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -32,6 +32,7 @@ SECURITY_READ_ONLY_LATE(bool) enable_dklog_serial_output = false;
+ static SIMPLE_LOCK_DECLARE(kprintf_lock, 0);
+ 
+ static void serial_putc_crlf(char c);
++extern void loader_log_putc(char c);
+ 
+ __startup_func
+ static void
+@@ -163,6 +164,7 @@ serial_putc_crlf(char c)
+ 	if (c == '\n') {
+ 		uart_putc('\r');
+ 	}
++	loader_log_putc(c);
+ 	uart_putc(c);
+ }
+ 
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -304,6 +304,19 @@
+ 
+ 
+ 
++#ifdef ARM64_BOARD_CONFIG_BCM2837
++#include <pexpert/arm64/BCM2837.h>
++
++#define MAX_L2_CLINE                   6
++#define MAX_CPUS                       9 /* the Pixel 8's 4 A510, 4 A715 and X3 (the loader's KERNEL_CPUS, run.c) */
++/* (two: a phone's efficiency and performance cores, "cluster-type" E and P in the loader's device tree -- what the Edge
++ * scheduler places threads by (BCM2837.h: __ARM_AMP__); one where every core is alike, QEMU's) */
++#define MAX_CPU_CLUSTERS               2
++
++#define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
++#endif  /* ARM64_BOARD_CONFIG_BCM2837 */
++
++
+ #ifdef ARM64_BOARD_CONFIG_VMAPPLE
+ #include <pexpert/arm64/VMAPPLE.h>
+ 
+diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
+--- a/pexpert/pexpert/arm64/boot.h
++++ b/pexpert/pexpert/arm64/boot.h
+@@ -15,6 +15,11 @@
+ #include <pexpert/arm/consistent_debug.h>
+ #include <pexpert/arm/protos.h>
+ 
++/*
++ * hakios: 1024, xnu-12377's own, as the loader (arch/arm64/boot/src/xnu.h) fills it in: the two must agree, or the
++ * kernel reads bootFlags and memSizeActual where the loader wrote none and sizes everything from garbage (thread_max < 0,
++ * sys_ulock.c assertion). 608 before, the older loader's layout: a run's arguments outgrew it.
++ */
+ #define BOOT_LINE_LENGTH 1024
+ 
+ /*

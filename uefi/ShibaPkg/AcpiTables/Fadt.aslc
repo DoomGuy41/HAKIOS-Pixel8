@@ -1,0 +1,21 @@
+/** @file
+  FADT: hardware-reduced ACPI, PSCI. Reset and power-off go through UEFI runtime services (PSCI SYSTEM_RESET /
+  SYSTEM_OFF in ArmPsciResetSystemLib), so no reset register.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+#include "ShibaAcpi.h"
+
+EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE  Fadt = {
+  .Header = SHIBA_ACPI_HEADER (
+              EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE,
+              EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE,
+              EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE_REVISION
+              ),
+  .PreferredPmProfile = EFI_ACPI_6_3_PM_PROFILE_TABLET,
+  .Flags              = EFI_ACPI_6_3_HW_REDUCED_ACPI | EFI_ACPI_6_3_LOW_POWER_S0_IDLE_CAPABLE,
+  .ArmBootArch        = EFI_ACPI_6_3_ARM_PSCI_COMPLIANT,
+  .MinorVersion       = EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE_MINOR_REVISION,
+  // every other field is 0: no legacy PM blocks, no reset register, XDsdt filled by AcpiTableDxe
+};
+
+VOID *CONST  ReferenceAcpiTable = &Fadt;

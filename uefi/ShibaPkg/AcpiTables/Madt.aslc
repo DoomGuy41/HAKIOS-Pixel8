@@ -1,0 +1,39 @@
+/** @file
+  MADT: GICv3 (GICD 0x10400000, redistributors 0x10440000, 0x20000 apart), 9 cores in Aff1 (DT cpu@0..cpu@800).
+  PMU PPI 7 -> GSIV 23, GIC maintenance PPI 9 -> GSIV 25. Efficiency class: 0 = Cortex-A510 (cpu0-3),
+  1 = Cortex-A715 (cpu4-7), 2 = Cortex-X3 (cpu8) (DT capacity-dmips-mhz 193 / 927 / 1024).
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+#include "ShibaAcpi.h"
+
+#define GICR(n)       (0x10440000ULL + 0x20000ULL * (n))
+#define ON(n)         (((n) < SHIBA_ACPI_CPUS) ? EFI_ACPI_6_3_GIC_ENABLED : 0)
+#define CPU(n, eff)   EFI_ACPI_6_3_GICC_STRUCTURE_INIT (0, n, 0x100 * (n), ON (n), 23, 0, 0, 0, 25, GICR (n), eff, 0)
+
+#pragma pack (1)
+typedef struct {
+  EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER    Header;
+  EFI_ACPI_6_3_GIC_STRUCTURE                             Gicc[9];
+  EFI_ACPI_6_3_GIC_DISTRIBUTOR_STRUCTURE                 Gicd;
+} SHIBA_MADT;
+#pragma pack ()
+
+SHIBA_MADT  Madt = {
+  {
+    SHIBA_ACPI_HEADER (
+      EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE,
+      SHIBA_MADT,
+      EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_REVISION
+      ),
+    0,                                  // LocalApicAddress
+    0                                   // Flags
+  },
+  {
+    CPU (0, 0), CPU (1, 0), CPU (2, 0), CPU (3, 0),
+    CPU (4, 1), CPU (5, 1), CPU (6, 1), CPU (7, 1),
+    CPU (8, 2)
+  },
+  EFI_ACPI_6_0_GIC_DISTRIBUTOR_INIT (0, 0x10400000, 0, EFI_ACPI_6_0_GIC_V3)
+};
+
+VOID *CONST  ReferenceAcpiTable = &Madt;
