@@ -24,14 +24,17 @@ DROPBEAR_SHA256=e098034a843699200c8c977a991fff73159735bf795d5f72ef672c41a6b1ae81
 DROPBEAR_URL=https://matt.ucc.asn.au/dropbear/releases/$DROPBEAR.tar.bz2
 MKSH=mksh-R59c
 MKSH_SHA256=77ae1665a337f1c48c61d6b961db3e52119b38e58884d1c89684af31f87bc506
-MKSH_URL=http://www.mirbsd.org/MirOS/dist/mir/mksh/$MKSH.tgz
+# (the same file at three places: mirbsd.org does not answer everybody)
+MKSH_URL="https://mbsd.evolvis.org/MirOS/dist/mir/mksh/$MKSH.tgz https://distfiles.macports.org/mksh/$MKSH.tgz http://www.mirbsd.org/MirOS/dist/mir/mksh/$MKSH.tgz"
 KEYS=${SSH_KEYS:-$(cd "$IOS_REPO/.." && pwd)/ssh}
 
 W=$XNUDEPS/build/ssh
 mkdir -p "$W" "$OBJ"
-fetch() { # fetch URL SHA256 FILE
+fetch() { # fetch "URL..." SHA256 FILE
+	local u
 	if [ ! -f "$W/$3" ]; then
-		curl -sfL --max-time 300 -o "$W/$3.part" "$1" || { echo "ssh.sh: could not download $1" >&2; exit 1; }
+		for u in $1; do curl -sfL --connect-timeout 20 --max-time 300 --retry 2 -o "$W/$3.part" "$u" && break; rm -f "$W/$3.part"; done
+		[ -f "$W/$3.part" ] || { echo "ssh.sh: could not download $1" >&2; exit 1; }
 		mv "$W/$3.part" "$W/$3"
 	fi
 	echo "$2  $W/$3" | sha256sum -c --quiet - || { echo "ssh.sh: $3 is not the file this script was written for" >&2; exit 1; }
