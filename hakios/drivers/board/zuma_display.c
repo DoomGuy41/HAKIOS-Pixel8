@@ -119,9 +119,9 @@ static lck_mtx_t *zd_lock;
 static uint32_t zd_hz = 60;             /* the rate last set (60: ABL's) */
 static uint32_t zd_dbv;                 /* the brightness last asked for (0: none yet, or dark) */
 /*
- * The link to the panel takes a command between two readouts only, so one sent at any time held zd_lock for up to a refresh, and
- * with it the next frame: with the automatic brightness on its way every third to eighth frame of a scrolling page came a refresh
- * late, and the frames after it too (2026-12-25). The refresh thread sends the last one asked for, right after a readout.
+ * The brightness asked for goes to the panel from the refresh thread, right after a readout. Sent by whoever asked, under
+ * zd_lock, it waited for the link to be free between two readouts, and the next frame waited for the lock: 84 changes held
+ * frames for 100 ms in all, up to 7.2 ms one (2026-12-25); now none.
  */
 static bool zd_dbv_new;
 static uint32_t zd_dbv_aside = 1, zd_dbv_asked, zd_dbv_sent;

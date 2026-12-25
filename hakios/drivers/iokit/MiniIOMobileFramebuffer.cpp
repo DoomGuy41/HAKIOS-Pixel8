@@ -414,9 +414,9 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, swaps, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG
 SYSCTL_PROC(_kern_hakios, OID_AUTO, shown, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_shown, "A",
     "the last frames on the panel: ms, refreshes since the one before, us waited for the refresh, swap");
 /*
- * Frames left out because the one after them was ready too (skipLate). The window server and the panel run at the same rate, so
- * a delay of a frame or two, once there, never went away: every surface was then in use, the window server waited for one, and
- * every fourth refresh had nothing new, until the screen was next switched off (79 % of the refreshes instead of 98).
+ * Frames left out because the one after them was ready too (skipLate). When every third frame has to be copied (no piece of memory
+ * the panel can fetch was free for it: SCANOUT_SLOTS in MiniIOSurface.cpp) this halves the jerks of a scrolling page, while the
+ * share of refreshes with a new picture stays the same (76 to 79 %, 2026-12-25).
  */
 static uint32_t gSkipLate = 1, gSkipped;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_aside, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfaceClearAside, 0, "kept surfaces are cleared off the display's thread");

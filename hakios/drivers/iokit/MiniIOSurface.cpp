@@ -174,9 +174,9 @@ OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
  * this ran beside it), or a moment later by a thread of this file's if no frames are going
  * out, or by whoever asks for the memory if that comes first.
  *
- * Where the panel fetches the surfaces itself (Pixel 8) nothing is copied, and the display's thread has to hand over the next
- * frame: clearing 12 MB and writing it back held it for 10 ms, whenever a page scrolled in Safari let go of a big surface, and
- * every frame after it was late too (2026-12-25). There a thread of its own does it at once (gSurfaceClearAside).
+ * Where the panel fetches the surfaces itself (Pixel 8) nothing is copied and the display's thread only hands over frames:
+ * a thread of its own clears there (gSurfaceClearAside), which keeps some 2 ms a piece, twice a scroll, off that thread. No
+ * gain in the frames shown was measured from it (2026-12-25).
  */
 #define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
 #define SURFACE_KEPT            4
