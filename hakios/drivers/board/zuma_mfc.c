@@ -1204,7 +1204,8 @@ encode(struct mfc_session *s, struct hakios_mfc_encode *e)
 static int
 mfc_clone(__unused dev_t dev, int action)
 {
-	int got = -1;
+	static uint64_t given_at[SESSIONS + 1];
+	int got = -1, again = 0;
 
 	if (action != DEVFS_CLONE_ALLOC) {
 		return 0;
@@ -1212,9 +1213,21 @@ mfc_clone(__unused dev_t dev, int action)
 	lck_mtx_lock(&mfc_lock);
 	for (int i = 1; i <= SESSIONS && got < 0; i++) {
 		if (!minor_taken[i]) {
-			minor_taken[i] = true;
 			got = i;
 		}
+	}
+	/* (a lookup no open followed keeps its minor: with none left, the one longest given and not open; see kb_clone) */
+	for (int i = 1; i <= SESSIONS && got < 0; i++) {
+		if (sessions[i] == NULL && (again == 0 || given_at[i] < given_at[again])) {
+			again = i;
+		}
+	}
+	if (got < 0 && again != 0) {
+		got = again;
+	}
+	if (got > 0) {
+		minor_taken[got] = true;
+		given_at[got] = mach_absolute_time();
 	}
 	lck_mtx_unlock(&mfc_lock);
 	return got;

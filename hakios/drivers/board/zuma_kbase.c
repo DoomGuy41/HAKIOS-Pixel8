@@ -198,6 +198,8 @@ static struct {
 	lck_mtx_t *pp_lock;             /* leaf lock for low-pool page-table bitmap (pp_alloc / pp_free) */
 	struct kb_ctx *ctx[KB_MAX_CTX + 1];
 	uint8_t minor_used[KB_MAX_CTX + 1];
+	uint64_t minor_at[KB_MAX_CTX + 1];              /* when a lookup was given it */
+	uint32_t minors_again;
 	struct kb_group *all[KB_MAX_GROUPS];
 	struct kb_group *slot[KB_SLOTS];
 	uint32_t nslots;
@@ -3072,18 +3074,36 @@ static int
 kb_clone(__unused dev_t dev, int action)
 {
 	if (action == DEVFS_CLONE_ALLOC) {
-		int r = -1;
+		int r = -1, again = 0;
+
 		lck_mtx_lock(kb.lock);
 		for (int m = 1; m <= KB_MAX_CTX; m++) {
 			if (!kb.minor_used[m]) {
-				kb.minor_used[m] = 1;
 				r = m;
 				break;
 			}
 		}
+		/*
+		 * devfs asks at every lookup, a stat or a refused open too, and says nothing when no open follows: those minors
+		 * were never had back, and after some 20 minutes no program begun then had a GPU (Weather without its clouds,
+		 * wallpapers without theirs, 2026-12-25). With none left, the one longest given and not open.
+		 */
+		for (int m = 1; r < 0 && m <= KB_MAX_CTX; m++) {
+			if (kb.ctx[m] == NULL && (again == 0 || kb.minor_at[m] < kb.minor_at[again])) {
+				again = m;
+			}
+		}
+		if (r < 0 && again != 0) {
+			r = again;
+			kb.minors_again++;
+		}
+		if (r > 0) {
+			kb.minor_used[r] = 1;
+			kb.minor_at[r] = mach_absolute_time();
+		}
 		lck_mtx_unlock(kb.lock);
 		if (r < 0) {
-			printf("zkbase: all %d contexts taken: an open of /dev/mali0 fails (ENOMEM)\n", KB_MAX_CTX);
+			printf("zkbase: all %d contexts open: an open of /dev/mali0 fails (ENOMEM)\n", KB_MAX_CTX);
 		}
 		return r;
 	}
