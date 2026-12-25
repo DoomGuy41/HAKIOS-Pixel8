@@ -1588,10 +1588,11 @@ modem_sysctl SYSCTL_HANDLER_ARGS
 	int error;
 
 	snprintf(now, sizeof(now), "service %d, link %s: frames in %llu, out %llu, lost %llu; link up %llu, down %llu, failed %llu; "
-	    "active %d, wakeup %d, wrst %d, message 0x%x, status 0x%x, fmt %x %x %x %x\n", serving,
+	    "active %d, wakeup %d, wrst %d, message 0x%x, status 0x%x, fmt %x %x %x %x, raw %x %x %x %x\n", serving,
 	    linked ? "up" : "down", n_in, n_out, n_lost, n_up, n_down, n_failed, pins[1] ? pin_get(P_IN_ACTIVE) : -1,
 	    pins[1] ? pin_get(P_IN_WAKEUP) : -1, pins[1] ? pin_get(P_IN_WRST) : -1, ipc ? rd(ipc, SH_CP2AP_MSG) : 0,
-	    ipc ? rd(ipc, SH_CP2AP_STATUS) : 0, ipc ? rd(ipc, 8) : 0, ipc ? rd(ipc, 12) : 0, ipc ? rd(ipc, 16) : 0, ipc ? rd(ipc, 20) : 0);
+	    ipc ? rd(ipc, SH_CP2AP_STATUS) : 0, ipc ? rd(ipc, 8) : 0, ipc ? rd(ipc, 12) : 0, ipc ? rd(ipc, 16) : 0, ipc ? rd(ipc, 20) : 0,
+	    ipc ? rd(ipc, 24) : 0, ipc ? rd(ipc, 28) : 0, ipc ? rd(ipc, 32) : 0, ipc ? rd(ipc, 36) : 0);
 	error = SYSCTL_OUT(req, now, strlen(now));
 	return error ? error : SYSCTL_OUT(req, found, strlen(found) + 1);
 }
