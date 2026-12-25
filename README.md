@@ -68,7 +68,8 @@ Checked on one phone, a Pixel 8 with 128 GB.
 | Updating a package with Sileo's own button | Not tried (`apt` works) |
 
 **Speed.** The interface runs at 120 Hz. Of the refreshes with something moving, this share had a new picture (three rounds each, on the published build): opening
-Control Center 97 %, closing it 95 %, opening the notifications 93 %, closing them 98 %, opening Spotlight 90 %, closing it 79 %, closing an app 89 %. Swipes between pages have every refresh.
+Control Center 97 %, closing it 95 %, opening the notifications 93 %, closing them 98 %, opening Spotlight 90 %, closing it 79 %, closing an app 89 %, scrolling in
+an app just opened 78 %. Going to the next Home Screen page gives 46 %, back 84 %: the swipe itself has every refresh, the fade after it runs at 30 frames a second in iOS itself.
 Safari scrolls at 99 %, also after the screen was off; it used to stick at 79 % after some wake-ups. The Lock Screen's wallpaper gallery runs at about 84 frames a second, its picker at 73-105.
 Some frames are still lost while an app opens (71 %, part of it iOS' own slower fades). The first minute or two after a boot are busy.
 
