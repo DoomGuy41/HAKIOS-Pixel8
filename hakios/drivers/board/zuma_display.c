@@ -39,7 +39,7 @@ extern void IOSleep(unsigned int milliseconds);
 void hakios_zuma_display_init(void);
 bool hakios_zuma_scanout_available(void);
 bool hakios_zuma_scanout_start(uint64_t fb_phys, uint32_t panel_w, uint32_t panel_h);
-void hakios_zuma_scanout_flip(uint32_t pa, uint32_t w, uint32_t h, uint32_t stride, uint32_t swap);
+void hakios_zuma_scanout_flip(uint32_t pa, uint32_t w, uint32_t h, uint32_t stride, uint32_t swap, uint64_t wanted);
 extern void hakios_fb_swap_shown(uint32_t swap, uint64_t at, uint64_t refresh, uint64_t asked);   /* iokit/Kernel/MiniIOMobileFramebuffer.cpp */
 bool hakios_zuma_scanout_settle(uint32_t *err_out);
 void hakios_zuma_scanout_quiesce(void);
@@ -233,6 +233,13 @@ static uint32_t zd_saved_hdr_size;
 
 static bool zd_vblank_started, zd_vblank_stop, zd_vblank_ready;
 static uint64_t zd_vblank_at, zd_vblank_period, zd_vblank_count;
+/*
+ * The time the frame was made for (0: none given). It is not shown a refresh before that (kern.hakios.fb_hold): with three buffers a
+ * frame is ready one or two refreshes ahead, and shown as soon as it was, the picture ran ahead and fell back with every frame that
+ * took the GPU longer.
+ */
+static uint64_t zd_flip_wanted;
+static uint32_t zd_hold = 1, zd_held;
 static uint64_t zd_vblank_phase;        /* zd_vblank_at without the jitter of this thread's wakeups */
 static uint32_t zd_vblank_rate;
 static uint64_t zd_last_apply, zd_flip_frame = ~0ull;
@@ -753,7 +760,7 @@ zd_vblank_main(__unused void *argument, __unused wait_result_t result)
 		uint64_t now = mach_absolute_time(), previous = zd_vblank_at, delta, next;
 		bool done = (rd(dma_l0, RDMA_IRQ) & RDMA_FRAME_DONE) != 0;
 		bool busy = (rd(dma_l0, RDMA_ENABLE) & RDMA_OP_STATUS) != 0;
-		bool pending, force = false, recent;
+		bool pending, force = false, recent, hold;
 		uint32_t shown = 0;
 		uint64_t asked = 0;
 
@@ -790,7 +797,10 @@ zd_vblank_main(__unused void *argument, __unused wait_result_t result)
 				zd_aod_late += !out;
 			}
 		}
-		pending = zd_flip_valid || zd_want_on != zd_sent_on || (zd_sent_on && zd_aod_want != zd_aod);
+		hold = zd_flip_valid && !zd_aod && now + zd_vblank_period / 2 < zd_flip_wanted;
+
+		zd_held += hold && done;
+		pending = (zd_flip_valid && !hold) || zd_want_on != zd_sent_on || (zd_sent_on && zd_aod_want != zd_aod);
 		if (pending && now - zd_last_apply > force_abs) {
 			force = true;
 		}
@@ -830,7 +840,7 @@ zd_vblank_main(__unused void *argument, __unused wait_result_t result)
 					(void)zd_aod_send_light();
 				}
 			}
-			if (zd_flip_valid && !zd_shot_hold && (done || zd_flip_frame != zd_vblank_count || force)) {
+			if (zd_flip_valid && !hold && !zd_shot_hold && (done || zd_flip_frame != zd_vblank_count || force)) {
 				zdisp_program_geom(zd_flip_w, zd_flip_h, zd_flip_stride);
 				__asm__ volatile ("dsb sy" ::: "memory");
 				wr(dma_l0, RDMA_BASEADDR_P0, zd_flip_pa);
@@ -855,7 +865,7 @@ zd_vblank_main(__unused void *argument, __unused wait_result_t result)
 				zd_send_dbv();
 			}
 		}
-		pending = zd_flip_valid || zd_want_on != zd_sent_on || (zd_sent_on && zd_aod_want != zd_aod);
+		pending = (zd_flip_valid && !hold) || zd_want_on != zd_sent_on || (zd_sent_on && zd_aod_want != zd_aod);
 		lck_mtx_unlock(zd_lock);
 		if (shown != 0) {
 			/* (never a time still to come: CoreAnimation takes none) */
@@ -874,6 +884,10 @@ zd_vblank_main(__unused void *argument, __unused wait_result_t result)
 		} else {
 			now = mach_absolute_time();
 			next = zd_vblank_at + zd_vblank_period + after_abs;
+			/* (a held frame's turn begins during a readout: awake by then, to catch its end) */
+			if (hold && zd_flip_wanted - zd_vblank_period / 2 < next) {
+				next = zd_flip_wanted - zd_vblank_period / 2;
+			}
 			if (next <= now) {
 				next = now + after_abs;
 			}
@@ -1102,7 +1116,7 @@ hakios_zuma_scanout_start(uint64_t fb_phys, uint32_t panel_w, uint32_t panel_h)
 }
 
 void
-hakios_zuma_scanout_flip(uint32_t pa, uint32_t w, uint32_t h, uint32_t stride, uint32_t swap)
+hakios_zuma_scanout_flip(uint32_t pa, uint32_t w, uint32_t h, uint32_t stride, uint32_t swap, uint64_t wanted)
 {
 	extern void hakios_crumb(uint32_t place, uint32_t a, uint32_t b);
 	uint64_t asked;
@@ -1126,6 +1140,8 @@ hakios_zuma_scanout_flip(uint32_t pa, uint32_t w, uint32_t h, uint32_t stride, u
 	zd_flip_stride = stride;
 	zd_flip_swap = swap;
 	zd_flip_asked = mach_absolute_time();
+	/* (a time further off than four refreshes is none to wait for) */
+	zd_flip_wanted = zd_hold && wanted < zd_flip_asked + 4 * zd_vblank_period ? wanted : 0;
 	zd_flip_valid = true;
 	zd_pending_pa = pa;
 	lck_mtx_unlock(zd_lock);
@@ -1150,10 +1166,12 @@ hakios_zuma_scanout_settle(uint32_t *err_out)
 	if (!zd_scanout_ok) {
 		return true;
 	}
-	for (uint32_t waited = 0; waited < 250 && !taken; waited++) {   /* up to 25 ms (~3 refreshes at 120 Hz) */
+	for (uint32_t waited = 0; waited < 170 && !taken; waited++) {   /* some 50 ms: a frame may be held three refreshes */
 		taken = rd(dma_l0, RDMA_SHD_BASEADDR_P0) == zd_pending_pa;
 		if (!taken) {
-			delay_for_interval(100, NSEC_PER_USEC);
+			assert_wait_deadline_with_leeway((event_t)&zd_flip_wanted, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,
+			    mach_absolute_time() + zd_vblank_period / 28, 0);
+			(void)thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
 	dma_err = rd(dma_l0, RDMA_IRQ) & IDMA_ERR_IRQ_MASK;
@@ -1252,6 +1270,8 @@ sysctl_panel_te_hz SYSCTL_HANDLER_ARGS
 	hz = (int)te_hz(NULL);
 	return SYSCTL_OUT(req, &hz, sizeof(hz));
 }
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_hold, CTLFLAG_RW | CTLFLAG_LOCKED, &zd_hold, 0, "no frame is shown before the time it was made for");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_held, CTLFLAG_RD | CTLFLAG_LOCKED, &zd_held, 0, "refreshes frames waited for it");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, panel_te_hz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_panel_te_hz, "I",
     "the panel's TE pulses a second, measured over 250 ms");
 

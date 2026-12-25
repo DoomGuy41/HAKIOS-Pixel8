@@ -341,6 +341,40 @@ stage(uint32_t swap, unsigned which, uint64_t at)
 	}
 }
 
+/*
+ * SwapWait's answer (kern.hakios.swap_wait: 0, "a swap is on the panel as soon as it is made", as until 2026-12-25). CoreAnimation
+ * asks before every frame, without waiting (bit 31), whether the swap before the last is on the panel (bit 0): then the frame before
+ * it can be drawn into again. Told yes at once, it kept to two buffers and drew into the one the panel still read, and the GPU was
+ * held up for it: a frame of more than 8 ms was one of 16.7. GLASS: the last swap on the panel. A swap given out more than 50 ms ago
+ * (the display off, a frame left out) is no longer waited for.
+ */
+static uint32_t gSwapWait = 1, gSwapWaitBusy;
+static uint64_t micros(uint64_t absolute);
+
+static bool
+swapSettled(uint32_t swap, uint32_t flags, uint32_t glass)
+{
+	const int32_t ahead = (int32_t) (glass - swap);
+
+	if (gSwapWait == 0 || ahead > 0 || (ahead == 0 && (flags & 1) != 0)) {
+		return true;
+	}
+	if (gStages[swap % STAGE_LOG].swap != swap || gStages[swap % STAGE_LOG].at[STAGE_END] == 0) {
+		return true;
+	}
+	return ahead != 0 && micros(mach_absolute_time() - gStages[swap % STAGE_LOG].at[STAGE_END]) > 50000;
+}
+
+/* the time SWAP was made for, as mach_absolute_time tells it; 0: none given */
+static uint64_t
+wantedAt(uint32_t swap)
+{
+	const uint64_t at = gWanted[swap % WANTED_LOG].swap == swap ? gWanted[swap % WANTED_LOG].at : 0;
+
+	/* (the difference can come out just below 0: wrapping is right) */
+	return at != 0 ? at - (mach_continuous_time() - mach_absolute_time()) : 0;
+}
+
 extern "C" void hakios_fb_swap_written(uint32_t swap, uint64_t at);
 void
 hakios_fb_swap_written(uint32_t swap, uint64_t at)
@@ -422,6 +456,8 @@ static uint32_t gSkipLate = 1, gSkipped;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_aside, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfaceClearAside, 0, "kept surfaces are cleared off the display's thread");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_cleared, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfacesCleared[0], 0, "kept surfaces cleared");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, surf_cleared_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfacesCleared[1], 0, "and the microseconds it took");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, swap_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &gSwapWait, 0, "SwapWait says which swap is on the panel");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, swap_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gSwapWaitBusy, 0, "times it said: not yet");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_skip, CTLFLAG_RW | CTLFLAG_LOCKED, &gSkipLate, 0, "a late frame is left out when the next is ready");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_skipped, CTLFLAG_RD | CTLFLAG_LOCKED, &gSkipped, 0, "frames left out so");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, frames, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_frames, "A",
@@ -478,7 +514,7 @@ extern "C" void hakios_cpufreq_hint(void);   /* board/adreno.c: "THE BUS HUNG" *
 extern "C" void hakios_gpu_boost(void);      /* board/zuma_kbase.c: the GPU's top clock for 300 ms */
 extern "C" bool hakios_zuma_scanout_available(void);
 extern "C" bool hakios_zuma_scanout_start(uint64_t fb_phys, uint32_t panel_w, uint32_t panel_h);
-extern "C" void hakios_zuma_scanout_flip(uint32_t pa, uint32_t w, uint32_t h, uint32_t stride, uint32_t swap);
+extern "C" void hakios_zuma_scanout_flip(uint32_t pa, uint32_t w, uint32_t h, uint32_t stride, uint32_t swap, uint64_t wanted);
 extern "C" bool hakios_zuma_scanout_settle(uint32_t * err_out);
 extern "C" bool hakios_zuma_scanout_taken(void);
 extern "C" void hakios_zuma_scanout_quiesce(void);
@@ -2020,7 +2056,7 @@ void
 IOMobileFramebuffer::flipShow(unsigned buffer)
 {
 	if (fZumaScanout) {
-		hakios_zuma_scanout_flip((uint32_t) fFlipPhys[buffer], fPanelWidth, fPanelHeight, fRowBytes, fShowSwap);
+		hakios_zuma_scanout_flip((uint32_t) fFlipPhys[buffer], fPanelWidth, fPanelHeight, fRowBytes, fShowSwap, wantedAt(fShowSwap));
 		fPending = buffer;
 		fPendingSurface = NULL;
 		fStatFlips++;
@@ -2047,7 +2083,7 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	}
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	if (fZumaScanout) {
-		hakios_zuma_scanout_flip((uint32_t) address, s->info.width, s->info.height, s->info.bytesPerRow, fShowSwap);
+		hakios_zuma_scanout_flip((uint32_t) address, s->info.width, s->info.height, s->info.bytesPerRow, fShowSwap, wantedAt(fShowSwap));
 	} else {
 		pipeScaled(held);
 		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
@@ -4030,7 +4066,6 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		return kIOReturnSuccess;
 
 	case kFBMethodSwapWait:
-		/* a swap is on the screen as soon as it is made */
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
@@ -4039,6 +4074,20 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		if (gBook != NULL && gBookOn && args->scalarInputCount > 1 && (in[1] & 0x80000000u) != 0 &&
 		    (int32_t) (gBookGlass - (uint32_t) in[0]) < 0) {
 			return kIOReturnBusy;
+		}
+		if (args->scalarInputCount > 1 && in[0] != 0 && !(gBook != NULL && gBookOn)) {
+			const uint32_t swap = (uint32_t) in[0], flags = (uint32_t) in[1];
+
+			for (unsigned waited = 0; !swapSettled(swap, flags, gBookGlass); waited++) {
+				if ((flags & 0x80000000u) != 0) {
+					gSwapWaitBusy++;
+					return kIOReturnBusy;
+				}
+				if (waited >= 50) {
+					break;
+				}
+				IOSleep(1);
+			}
 		}
 		return kIOReturnSuccess;
 	case kFBMethodSwapSignal:
