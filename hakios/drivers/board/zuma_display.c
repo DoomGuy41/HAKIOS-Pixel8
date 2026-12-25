@@ -962,6 +962,35 @@ zuma_display_settled(void)
 	return !zd_flip_valid && rd(dma_l0, RDMA_SHD_BASEADDR_P0) == zd_pending_pa;
 }
 
+/*
+ * One of the panel's buffers for the processor to READ. They lie below XNU's RAM (0xfac00000...; phystokv() panics on
+ * them), so they are mapped here, cached, and what the cache holds of one is thrown away at each call: through the
+ * uncached mapping a frame took 0.06 to 0.8 s to read, and the frames drawn into it meanwhile showed as black lines.
+ */
+const uint8_t *zuma_display_cached(uint64_t base, size_t size);
+const uint8_t *
+zuma_display_cached(uint64_t base, size_t size)
+{
+	extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+	extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+	static struct { uint64_t base; vm_offset_t va; vm_size_t size; } maps[16];
+	unsigned i;
+
+	for (i = 0; i < 16 && maps[i].va != 0 && (maps[i].base != base || maps[i].size < size); i++) {
+		;
+	}
+	if (i == 16 || size == 0) {
+		return NULL;
+	}
+	if (maps[i].va == 0) {
+		maps[i].base = base;
+		maps[i].size = size;
+		maps[i].va = ml_io_map_unmappable((vm_offset_t)base, size, 0x2 /* VM_WIMG_DEFAULT */);
+	}
+	FlushPoC_DcacheRegion(maps[i].va, size);
+	return (const uint8_t *)maps[i].va;
+}
+
 int
 zuma_display_snapshot(const uint8_t **pixels, uint64_t *phys, uint32_t *width, uint32_t *height, uint32_t *row_bytes)
 {
@@ -977,24 +1006,10 @@ zuma_display_snapshot(const uint8_t **pixels, uint64_t *phys, uint32_t *width, u
 	if (base >= gPhysBase && base < gPhysBase + gPhysSize) {
 		*pixels = (const uint8_t *)phystokv(base);
 	} else {
-		/* the panel's own buffers lie below XNU's RAM (0xfac00000...): phystokv() panics on them, so they are mapped,
-		 * uncached (Device memory: read them in aligned words) */
-		static struct { uint64_t base; vm_offset_t va; vm_size_t size; } maps[4];
-		const vm_size_t size = (vm_size_t)zd_cur_stride * zd_cur_h;
-		unsigned i;
-
-		for (i = 0; i < 4 && maps[i].va != 0 && (maps[i].base != base || maps[i].size < size); i++) {
-			;
-		}
-		if (i == 4 || size == 0) {
+		*pixels = zuma_display_cached(base, (vm_size_t)zd_cur_stride * zd_cur_h);
+		if (*pixels == NULL) {
 			return ENXIO;
 		}
-		if (maps[i].va == 0) {
-			maps[i].va = ml_io_map((vm_offset_t)base, size);
-			maps[i].base = base;
-			maps[i].size = size;
-		}
-		*pixels = (const uint8_t *)maps[i].va;
 	}
 	*phys = base;
 	*width = zd_cur_w;

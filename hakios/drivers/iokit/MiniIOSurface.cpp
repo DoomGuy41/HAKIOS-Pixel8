@@ -1298,6 +1298,27 @@ MiniIOSurfaceWritten(const struct hakios_surface * s)
  * else it showed the window server's frame while the GPU was still drawing it -- black or half-drawn patches.
  */
 extern "C" void MiniIOMobileFramebufferTrySettle(void);
+extern "C" bool MiniIOMobileFramebufferFrameComing(void);
+
+/* kern.hakios.scan_over: times the GPU was to draw into a surface the panel still showed, how many of them it drew over it
+ * all the same after 20 ms (a half-drawn picture on the panel), and the last such surface and its time */
+static uint32_t gScanWaited, gScanOver, gScanOverLast;
+static uint64_t gScanOverAt;
+
+static int
+scanOverSysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char line[128];
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(gScanOverAt, &ns);
+	snprintf(line, sizeof(line), "waited %u, drawn over %u, last surface %u at %llu ms", gScanWaited, gScanOver, gScanOverLast,
+	    ns / NSEC_PER_MSEC);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, scan_over, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, scanOverSysctl, "A", "");
 
 extern "C" void
 MiniIOSurfaceGPUBusy(uint32_t sid, int32_t delta)
@@ -1311,13 +1332,23 @@ MiniIOSurfaceGPUBusy(uint32_t sid, int32_t delta)
 		return;
 	}
 	if (delta > 0 && s->shownReading != 0) {
-		/* Never let Mali overwrite a surface while the DPU is still scanning it out (BoardGPU.cpp:1717) */
-		for (uint32_t waited = 0; waited < 200 && s->shownReading != 0; waited++) {
+		/*
+		 * Never let Mali overwrite a surface while the DPU is still scanning it out (BoardGPU.cpp:1717). While a frame is
+		 * on its way to take its place, until it has (the GPU slow with that frame, all of the window server's buffers in
+		 * use: after 20 ms, as it was, the half-drawn picture was on the panel); with none, 20 ms.
+		 */
+		for (uint32_t waited = 0; s->shownReading != 0 && (waited < 200 || (waited < 5000 && MiniIOMobileFramebufferFrameComing())); waited++) {
 			MiniIOMobileFramebufferTrySettle();
 			if (s->shownReading == 0) {
 				break;
 			}
 			delay_for_interval(100, NSEC_PER_USEC);
+		}
+		gScanWaited++;
+		if (s->shownReading != 0) {
+			gScanOver++;
+			gScanOverLast = s->sid;
+			gScanOverAt = mach_absolute_time();
 		}
 	}
 	if (delta < 0) {

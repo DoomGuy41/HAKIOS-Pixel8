@@ -1913,6 +1913,51 @@ diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
  	if (blob->csb_entitlements != NULL) {
  		amfi->OSEntitlements_invalidate(blob->csb_entitlements);
  		osobject_release(blob->csb_entitlements);
+@@ -5968,6 +5989,31 @@ cs_validate_hash(
+ 		asha1 = (const uint32_t *) actual_hash;
+ 		esha1 = (const uint32_t *) expected_hash;
+ 
++		if (bcmp(expected_hash, actual_hash, hashtype->cs_size) != 0 &&
++		    blob->csb_hash_firstlevel_pageshift == 0) {
++			/*
++			 * hakios: the clock functions of the shared cache are changed as their page is read in
++			 * (hakios_timebase_patch(), osfmk/arm64/machine_routines.c). If the page holds just that, its hash
++			 * is made with Apple's words in those places.
++			 */
++			extern unsigned hakios_timebase_pieces(const uint32_t *page, size_t bytes, size_t at[],
++			    const void *was[], size_t length[], unsigned max);
++			size_t at[4], length[4], from = 0;
++			const void *was[4];
++			const unsigned pieces = hakios_timebase_pieces((const uint32_t *)data, size, at, was, length, 4);
++
++			if (pieces != 0) {
++				hashtype->cs_init(&mdctx);
++				for (unsigned i = 0; i < pieces; i++) {
++					hashtype->cs_update(&mdctx, (const uint8_t *)data + from, at[i] - from);
++					hashtype->cs_update(&mdctx, was[i], length[i]);
++					from = at[i] + length[i];
++				}
++				hashtype->cs_update(&mdctx, (const uint8_t *)data + from, size - from);
++				hashtype->cs_final(actual_hash, &mdctx);
++			}
++		}
++
+ 		if (bcmp(expected_hash, actual_hash, hashtype->cs_size) != 0) {
+ 			if (cs_debug) {
+ 				printf("CODE SIGNING: cs_validate_page: "
+@@ -5981,6 +6027,12 @@ cs_validate_hash(
+ 				    esha1[3], esha1[4]);
+ 			}
+ 			cs_validate_page_bad_hash++;
++			if (cs_validate_page_bad_hash <= 200) {
++				printf("CODE SIGNING: wrong hash: mobj %p off 0x%llx size 0x%lx slot shift %u flags %#x "
++				    "platform %d: first words %#llx %#llx\n", pager, page_offset, size,
++				    blob->csb_hash_pageshift, blob->csb_flags, blob->csb_platform_binary,
++				    ((const uint64_t *)data)[0], ((const uint64_t *)data)[1]);
++			}
+ 			*tainted |= CS_VALIDATE_TAINTED;
+ 		} else {
+ 			if (cs_debug > 10) {
 diff --git a/bsd/sys/event_private.h b/bsd/sys/event_private.h
 --- a/bsd/sys/event_private.h
 +++ b/bsd/sys/event_private.h

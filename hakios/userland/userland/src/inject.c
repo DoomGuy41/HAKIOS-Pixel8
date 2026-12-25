@@ -3816,6 +3816,13 @@ hakios_init(void)
 		 */
 		setenv("CA_DISABLE_DETACHED", "1", 0);
 		/*
+		 * The screen's pixels plain (2026-12-25): on this model CoreAnimation asks for them compressed ('&BGA'), gets the
+		 * plain BGRA this display shows, sees at the next frame that its surface is not what it wants, takes another and
+		 * draws the whole screen into it -- every frame, for the hand of a clock too. The surface given up went back to
+		 * its pool while the panel still showed it, and the frame after was drawn into it, in full view.
+		 */
+		setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 0);
+		/*
 		 * The always-on display's flipbook shows each picture it has drawn (1, "FullSize"). By itself it keeps two buffers and
 		 * has the display processor copy the changed parts of a picture into them (IOMobileFramebufferSwapSetBlit), which
 		 * this display cannot: the screen stayed black. Set, CoreAnimation has a flipbook whether MobileGestalt says so or not.

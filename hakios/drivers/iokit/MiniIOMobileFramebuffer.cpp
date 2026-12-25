@@ -634,6 +634,7 @@ struct rec_frame {
 	uint64_t nanoseconds;           /* since the first frame of the recording */
 };
 
+extern "C" const uint8_t * zuma_display_cached(uint64_t base, size_t size);
 extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, kernel address }: osfmk/arm64/loader_return.c */
 
 /*
@@ -861,11 +862,12 @@ public:
 	volatile uint32_t fScanLate;            /* bands of the frame written too late for their readout */
 	uint32_t        fScanCleanFrames, fStatScanLate, fStatScanFrames;
 	void scanCalibrate(void);
-	void record(MiniIOSurface * s);
+	void record(MiniIOSurface * s, const uint8_t * pixels);
 	void flipStart(void);
 	unsigned flipBack(void);
 	void flipSettle(void);
 	void flipTrySettle(void);
+	bool frameComing(void) const { return fSwapsWaiting != 0 || fPending != FLIP_NONE || fPendingSurface != NULL; }
 	void flipShow(unsigned buffer);
 	void flipShowSurface(MiniIOSurface * s, uint64_t address);
 	void pipeWrite(uint32_t offset, uint32_t value, const char * name);
@@ -1885,6 +1887,15 @@ MiniIOMobileFramebufferTrySettle(void)
 	}
 }
 
+/* whether a frame is to come after the one on the panel: a swap handed over, or a flip not taken yet */
+extern "C" bool
+MiniIOMobileFramebufferFrameComing(void)
+{
+	IOMobileFramebuffer * fb = gFlipping;
+
+	return fb != NULL && fb->frameComing();
+}
+
 void
 IOMobileFramebuffer::flipSettle(void)
 {
@@ -2061,7 +2072,7 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	MiniIOSurface * s = surfaces[0];
 	int32_t src[4], dst[4];
 
-	if (!fScanoutOK || fRecBase != NULL || fDiff || s == NULL || swapWord(swap, SWAP_SURFACE(0)) == 0) {
+	if (!fScanoutOK || fDiff || s == NULL || swapWord(swap, SWAP_SURFACE(0)) == 0) {
 		return NULL;
 	}
 	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
@@ -2139,7 +2150,7 @@ hakios_display_quiesce(void)
 extern "C" volatile uint32_t hakios_rec_paused = 0;
 
 void
-IOMobileFramebuffer::record(MiniIOSurface * s)
+IOMobileFramebuffer::record(MiniIOSurface * s, const uint8_t * pixels)
 {
 	if (hakios_rec_paused) {
 		return;
@@ -2194,7 +2205,7 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 		return;
 	}
 	for (uint32_t y = 0; y < header->height; y++) {
-		const uint32_t * from = (const uint32_t *) (s->pixels() + (size_t) (y * REC_STEP + 1) * s->info.bytesPerRow);
+		const uint32_t * from = (const uint32_t *) (pixels + (size_t) (y * REC_STEP + 1) * s->info.bytesPerRow);
 
 		for (uint32_t x = 0; x < header->width; x++) {
 			uint32_t pixel = from[x * REC_STEP + 1];        /* B G R A in memory */
@@ -3454,6 +3465,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		scanObserve();
 	}
+	/* (before the window server has the buffers back; one the panel fetches itself, through the cache: 2 ms, not 60) */
+	if (fRecBase != NULL && scanned != NULL) {
+		const uint8_t * pixels = zuma_display_cached(scannedAt, (size_t) scanned->info.bytesPerRow * scanned->info.height);
+
+		if (pixels != NULL) {
+			record(scanned, pixels);
+		}
+	} else if (fRecBase != NULL && recorded != NULL) {
+		record(recorded, recorded->pixels());
+	}
 	/*
 	 * Only now is the frame in the panel's memory: the swap after it may be handed over. Given back any
 	 * earlier, the window server would draw a frame more ahead of the panel than fb_queue says.
@@ -3464,9 +3485,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 	IOLockUnlock(fSwapLock);
 	drawn = mach_absolute_time();
-	if (recorded != NULL) {
-		record(recorded);
-	}
 	fSwapsShown++;
 	if (gTouchLat) {
 		hakios_tl("tl: v %u ready %llu shown %llu done %llu composed %llu target %llu late %u lead %llu\n",
@@ -4011,7 +4029,8 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait:
+		/* a swap is on the screen as soon as it is made */
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));

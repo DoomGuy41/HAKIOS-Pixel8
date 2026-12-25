@@ -176,6 +176,77 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  	case DYLD_CHAINED_PTR_64:
  		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
  		break;
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -2925,6 +2925,53 @@ vm_fault_cs_check_violation(
+ 	return KERN_SUCCESS;
+ }
+ 
++/*
++ * hakios: say which file a page comes from that makes a process lose its CS_VALID (cs_invalid_page() names the address
++ * only). From then on every entitlement question about that process is refused (csops: EINVAL).
++ */
++static void
++vm_fault_cs_say_page(
++	vm_object_t object,
++	vm_page_t m,
++	vm_prot_t prot,
++	vm_map_offset_t vaddr)
++{
++	static unsigned said;
++	vm_object_t file_object = object, shadow;
++	vm_object_offset_t file_offset = m->vmp_offset;
++	boolean_t truncated = FALSE;
++	char *names;
++
++	if (said >= 200) {
++		return;
++	}
++	said++;
++	while ((shadow = file_object->shadow) != VM_OBJECT_NULL) {
++		vm_object_lock_shared(shadow);
++		if (file_object != object) {
++			vm_object_unlock(file_object);
++		}
++		file_offset += file_object->vo_shadow_offset;
++		file_object = shadow;
++	}
++	names = kalloc_data(2048, Z_WAITOK | Z_ZERO);
++	if (names != NULL && file_object->pager != NULL) {
++		(void)vnode_pager_get_object_name(file_object->pager, names, 1024, names + 1024, 1024, &truncated);
++	}
++	printf("CODE SIGNING: page of p=%d[%s] at 0x%llx, prot %d: file \"%s\" (%s) offset 0x%llx: "
++	    "signed %d validated %#x tainted %#x wpmapped %d dirty %d internal %d\n",
++	    proc_selfpid(), get_bsdtask_info(current_task()) != NULL ?
++	    proc_name_address(get_bsdtask_info(current_task())) : "?", (uint64_t)vaddr, (int)prot,
++	    names != NULL ? names : "?", names != NULL ? names + 1024 : "?", file_offset, object->code_signed,
++	    m->vmp_cs_validated, m->vmp_cs_tainted, m->vmp_wpmapped, m->vmp_dirty, object->internal);
++	if (names != NULL) {
++		kfree_data(names, 2048);
++	}
++	if (file_object != object) {
++		vm_object_unlock(file_object);
++	}
++}
++
+ /*
+  * Handles a code signing violation by either rejecting the page or forcing a disconnect.
+  * @param must_disconnect This value will be set to true if the caller must disconnect
+@@ -2972,7 +3019,13 @@ vm_fault_cs_handle_violation(
+ 			    m->vmp_wpmapped ? "yes" : "no",
+ 			    (int)prot);
+ 		}
++		extern unsigned long cs_procs_invalidated;
++		unsigned long invalidated = cs_procs_invalidated;
++
+ 		reject_page = cs_invalid_page((addr64_t) vaddr, &cs_killed);
++		if (!reject_page && cs_procs_invalidated != invalidated) {
++			vm_fault_cs_say_page(object, m, prot, vaddr);
++		}
+ 	}
+ 
+ 	if (reject_page) {
 diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
 --- a/osfmk/vm/vm_kern.c
 +++ b/osfmk/vm/vm_kern.c

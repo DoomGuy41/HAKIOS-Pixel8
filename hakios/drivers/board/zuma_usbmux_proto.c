@@ -269,12 +269,7 @@ screen_thread(void *parameter, __unused wait_result_t result)
 			flips0 = zuma_display_flip_count();
 			t0 = mach_absolute_time();
 			for (uint32_t y = 0; y < h; y++) {
-				/* (aligned words: it may be Device memory) */
-				const volatile uint32_t *from = (const volatile uint32_t *)(uintptr_t)(pixels + (uint64_t)y * rb);
-				uint32_t *into = (uint32_t *)(uintptr_t)(raw + (uint64_t)y * w * 4);
-				for (uint32_t x = 0; x < w; x++) {
-					into[x] = from[x];
-				}
+				memcpy(raw + (uint64_t)y * w * 4, pixels + (uint64_t)y * rb, (size_t)w * 4);
 			}
 			t1 = mach_absolute_time();
 			flips1 = zuma_display_flip_count();
