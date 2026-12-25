@@ -3,7 +3,8 @@
  * SOCKET from a path of its own and gets every frame from then on until it goes (mdm.c).
  *
  * The files are our own copies in DIR; the partition they came from is never touched. The first state of each is kept as
- * NAME.first, and a write replaces the whole file at its end. */
+ * NAME.first, and a write replaces the whole file at its end. The modem also opens files by path: the operators'
+ * settings, which it reads from DIR/carrierconfig; nothing else can be opened, and only for reading. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -130,6 +131,89 @@ copy(const char *from, const char *to)
 	return good;
 }
 
+/* files opened by path, by the number the modem gave them */
+#define FILES 8
+static struct opened { uint32_t file, at, left; int fd; uint16_t number; } opened[FILES];
+
+static struct opened *
+opened_find(uint32_t file)
+{
+	for (int i = 0; file && i < FILES; i++) {
+		if (opened[i].file == file) {
+			return &opened[i];
+		}
+	}
+	return NULL;
+}
+
+static void
+opened_close(struct opened *o)
+{
+	close(o->fd);
+	o->file = 0;
+}
+
+/* file, unknown, path, flags of Linux */
+static void
+path_open(const struct rfs *r)
+{
+	static const char root[] = "carrierconfig/";
+	const char *path = (const char *)&r->w[2], *name;
+	uint32_t file = r->w[0], flags = 2;
+	struct opened *o = opened_find(file);
+	char real[320];
+	struct stat st;
+
+	if (r->length >= 0x10c) {
+		memcpy(&flags, (const uint8_t *)r->w + 0x108, sizeof(flags));
+	}
+	if (file <= 3 || r->length <= 8 || strnlen(path, r->length - 8 < 256 ? r->length - 8 : 256) == (r->length - 8 < 256 ? r->length - 8 : 256) ||
+	    (name = strstr(path, root)) == NULL || strstr(name, "..") || (flags & 3) != 0) {
+		say("file %u by path: refused (flags %x)", file, flags);
+		rfs_status(r->number, 1, file);
+		return;
+	}
+	if (o) {
+		opened_close(o);
+	}
+	for (int i = 0; i < FILES && !o; i++) {
+		o = opened[i].file ? NULL : &opened[i];
+	}
+	snprintf(real, sizeof(real), DIR "%s", name);
+	if (!o || (o->fd = open(real, O_RDONLY | O_NOFOLLOW)) < 0) {
+		say("%s: %s", name, o ? strerror(errno) : "too many open");
+		rfs_status(r->number, 1, file);
+		return;
+	}
+	if (fstat(o->fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(o->fd);
+		rfs_status(r->number, 1, file);
+		return;
+	}
+	o->file = file;
+	o->at = o->left = 0;
+	say("%s: open, %lld bytes", name, (long long)st.st_size);
+	/* the size stands behind the 8 bytes that Android's service counts */
+	struct rfs a = { .command = STATUS, .number = r->number, .length = 8, .w = { 0, file, (uint32_t)st.st_size } };
+	frame_send(CH_RFS, &a, 20);
+}
+
+static void
+path_give(struct opened *o)
+{
+	uint8_t data[PIECE];
+	ssize_t n = pread(o->fd, data, o->left < PIECE ? o->left : PIECE, o->at);
+
+	if (n <= 0) {
+		o->left = 0;
+		rfs_status(o->number, n == 0 ? 8 : 3, o->file);         /* 8: the file's end */
+		return;
+	}
+	rfs_send(READ, o->number, 12 + (uint32_t)n, o->file, o->at, (uint32_t)n, data, (uint32_t)n);
+	o->at += (uint32_t)n;
+	o->left -= (uint32_t)n;
+}
+
 static void
 piece_ask(void)
 {
@@ -158,7 +242,21 @@ request(const struct rfs *r)
 	uint32_t file = r->w[0];
 	char first[128];
 	struct stat st;
+	struct opened *o = opened_find(file);
 
+	if (o) {
+		if (r->w[3] != 1) {
+			rfs_status(r->number, 7, file);
+			return;
+		}
+		if (r->w[1] != UINT32_MAX) {
+			o->at = r->w[1];
+		}
+		o->number = r->number;
+		o->left = r->w[2];
+		path_give(o);
+		return;
+	}
 	io_end(false);
 	if (file < 1 || file > 3 || (r->w[3] != 1 && r->w[3] != 2)) {
 		rfs_status(r->number, 6, file);
@@ -208,9 +306,16 @@ rfs(const struct rfs *r, size_t n)
 	case UNPROTECT:
 	case PROTECT:
 	case CLOSE:
+		if (r->command == CLOSE && opened_find(r->w[0])) {
+			opened_close(opened_find(r->w[0]));
+		}
 		rfs_status(r->number, 0, r->w[0]);
 		break;
 	case OPEN:
+		if (r->w[0] > 3) {
+			path_open(r);
+			break;
+		}
 		rfs_status(r->number, r->w[0] >= 1 && r->w[0] <= 3 ? 0 : 6, r->w[0]);
 		break;
 	case REQUEST:
@@ -219,6 +324,16 @@ rfs(const struct rfs *r, size_t n)
 		}
 		break;
 	case READ:                      /* what we gave has come: status, file */
+		if (r->length >= 8 && opened_find(r->w[1])) {
+			struct opened *o = opened_find(r->w[1]);
+
+			if (r->w[0] == 0 && o->left) {
+				path_give(o);
+			} else if (r->w[0] == 0) {
+				rfs_status(o->number, 0, o->file);
+			}
+			break;
+		}
 		if (io.kind == READ) {
 			if (r->w[0] != 0) {
 				io_end(false);
