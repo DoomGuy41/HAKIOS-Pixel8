@@ -42,6 +42,7 @@
  * tries, and leaves the pages dirty for another round when it is held, as ramfs does.
  */
 
+#include <stdatomic.h>
 #include <kern/assert.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -1471,6 +1472,7 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_dataprotect_class, st.pclass);
 	VATTR_RETURN(vap, va_document_id, st.docid);
 	VATTR_RETURN(vap, va_write_gencount, st.gencount != 0 ? st.gencount : 1);
+	VATTR_RETURN(vap, va_extflags, (st.internal_flags & APFS_INODE_IS_SYNC_ROOT) ? EF_IS_SYNC_ROOT : 0);
 	VATTR_RETURN(vap, va_parentid, node->n_id == APFS_ROOT_DIR_INO_NUM ? APFS_ROOT_DIR_INO_NUM : st.parent);
 	if (VATTR_IS_ACTIVE(vap, va_name) && vap->va_name != NULL && node->n_id != APFS_ROOT_DIR_INO_NUM && st.name[0] != 0) {
 		/* (the primary link's: what fsgetpath() of a vnode vfs_vget made needs) */
@@ -2011,6 +2013,7 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
  * moves the data volume from its archive into this volume uses them). F_FULLFSYNC and F_BARRIERFSYNC: a commit.
  */
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
+#define RW_APFSIOC_MARK_PURGEABLE_AT    _IOWR('J', 111, uint64_t[6])            /* ... with a time (nsurlsessiond) */
 #define RAMFSIOC_GET_DOCID              _IOR('r', 1, uint32_t)
 #define RAMFSIOC_SET_DOCID              _IOW('r', 2, uint32_t)
 #define RAMFSIOC_GET_GENCOUNT           _IOR('r', 3, uint32_t)
@@ -2031,6 +2034,28 @@ struct rw_dir_stats {
 _Static_assert(sizeof(struct rw_dir_stats) == 0x110, "APFSIOC_DIR_STATS_OP");
 #define RW_APFSIOC_DIR_STATS_OP         _IOWR('J', 113, struct rw_dir_stats)
 #define RW_APFSIOC_CLONEGROUP_ITERATE   _IOWR('J', 135, uint64_t[13])
+/*
+ * The older pair of it: "keep statistics of this folder", and the numbers with a generation that moves whenever anything
+ * below the folder does. The file providers ask both of each folder they watch (TECHNICAL 94).
+ */
+struct rw_dir_stats1 {
+	uint64_t version;       /* 1 */
+	uint64_t count;
+	uint64_t size;
+	uint64_t key;
+	uint64_t generation;    /* (0 is taken for an error) */
+};
+_Static_assert(sizeof(struct rw_dir_stats1) == 40, "APFSIOC_GET_DIR_STATS");
+#define RW_APFSIOC_MAINTAIN_DIR_STATS   _IOW('J', 2, uint64_t)
+#define RW_APFSIOC_GET_DIR_STATS        _IOWR('J', 32, struct rw_dir_stats1)
+/*
+ * A folder's mark as the top of what a file provider keeps in step ("sync root"), and the number of the nearest one above a
+ * file (itself included; 0: none). FileProvider reads a file's attributes with the latter among them, and an error there is an
+ * error of the whole: "On My iPhone" stayed empty and Safari's downloads had nowhere to go (TECHNICAL 94)
+ */
+#define RW_APFSIOC_GET_SYNC_ROOT        _IOR('J', 72, uint32_t)
+#define RW_APFSIOC_SET_SYNC_ROOT        _IOW('J', 72, uint32_t)
+#define RW_APFSIOC_NEAREST_SYNC_ROOT    _IOR('J', 74, uint64_t)
 extern int apfs_ignition_ioctl(vnode_t vp, u_long command, caddr_t data);
 
 struct rw_ids {
@@ -2062,9 +2087,23 @@ rw_ids_cb(void *ctx, __unused const char *name, __unused size_t len, uint64_t id
 	return 0;
 }
 
-/* Everything below folder ID: how many, and the space they take (a file of several names: its part per name) */
+/* One file's part in a folder's generation: another number whenever its content, attributes or place change */
+static uint64_t
+rw_generation(uint64_t id, const struct apfs_fs_inode *st)
+{
+	uint64_t h = id * 0x9e3779b97f4a7c15ULL;
+
+	h = (h ^ (h >> 32) ^ st->ctime) * 0xbf58476d1ce4e5b9ULL;
+	h = (h ^ (h >> 29) ^ st->mtime ^ ((uint64_t)st->gencount << 32)) * 0x94d049bb133111ebULL;
+	return h ^ (h >> 32);
+}
+
+/*
+ * Everything below folder ID: how many, and the space they take (a file of several names: its part per name).
+ * With GENERATION, a sum over the folder and all of these, which moves with any of them (nothing has to be kept for it)
+ */
 static int
-rw_dir_stats(struct apfs_rwmount *rm, uint64_t id, uint64_t *count, uint64_t *allocated, vfs_context_t ctx)
+rw_dir_stats(struct apfs_rwmount *rm, uint64_t id, uint64_t *count, uint64_t *allocated, uint64_t *generation, vfs_context_t ctx)
 {
 	struct rw_ids l[2] = { { 0 } };         /* a folder's files; folders still to look into */
 	struct apfs_fs_inode *st = kalloc_type(struct apfs_fs_inode, Z_WAITOK | Z_NOFAIL);
@@ -2078,6 +2117,9 @@ rw_dir_stats(struct apfs_rwmount *rm, uint64_t id, uint64_t *count, uint64_t *al
 
 		l[0].used = 0;
 		rw_lock_shared(rm);
+		if (generation != NULL && apfs_fs_stat(&rm->rm_v, dir, st) == 0) {
+			*generation += rw_generation(dir, st);
+		}
 		error = apfs_fs_readdir(&rm->rm_v, dir, APFS_COOKIE_FIRST, rw_ids_cb, l);
 		rw_unlock_shared(rm);
 		*count += l[0].used + (l[1].used - before);
@@ -2086,6 +2128,9 @@ rw_dir_stats(struct apfs_rwmount *rm, uint64_t id, uint64_t *count, uint64_t *al
 			for (size_t end = MIN(i + 256, l[0].used); i < end; i++) {
 				if (apfs_fs_stat(&rm->rm_v, l[0].id[i], st) == 0) {
 					*allocated += (st->alloced - st->sparse) / (st->nlink > 1 ? (uint32_t)st->nlink : 1);
+					if (generation != NULL) {
+						*generation += rw_generation(l[0].id[i], st);
+					}
 				}
 			}
 			rw_unlock_shared(rm);
@@ -2106,6 +2151,31 @@ rw_dir_stats(struct apfs_rwmount *rm, uint64_t id, uint64_t *count, uint64_t *al
 	return error;
 }
 
+/* A request that is not known, said once with the first program that made it: some fail for it without a word */
+static void
+rw_unknown_ioctl(u_long command)
+{
+	static _Atomic uint32_t seen[48];
+	char name[MAXCOMLEN + 1] = "";
+
+	for (unsigned i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) {
+		uint32_t old = 0;
+
+		if (atomic_load(&seen[i]) == (uint32_t)command) {
+			return;
+		}
+		if (atomic_compare_exchange_strong(&seen[i], &old, (uint32_t)command)) {
+			proc_selfname(name, sizeof(name));
+			printf("apfs: request '%c' %u (%#x, %u bytes) of %s: not known\n", (int)((command >> 8) & 0xff),
+			    (unsigned)(command & 0xff), (uint32_t)command, (unsigned)IOCPARM_LEN(command), name);
+			return;
+		}
+		if (old == (uint32_t)command) {
+			return;
+		}
+	}
+}
+
 static int
 apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 {
@@ -2118,6 +2188,7 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 
 	switch (ap->a_command) {
 	case RW_APFSIOC_MARK_PURGEABLE:
+	case RW_APFSIOC_MARK_PURGEABLE_AT:
 		return 0;
 	case RW_APFSIOC_CLONEGROUP_ITERATE:
 		return ENOTSUP;
@@ -2148,7 +2219,88 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		d->attributes = 0xb;
 		d->origin = d->key = id;
 		/* (by number: the key alone is wanted) */
-		return (d->flags & 0x22) ? 0 : rw_dir_stats(rm, id, &d->count, &d->allocated, ap->a_context);
+		return (d->flags & 0x22) ? 0 : rw_dir_stats(rm, id, &d->count, &d->allocated, NULL, ap->a_context);
+	}
+	case RW_APFSIOC_MAINTAIN_DIR_STATS:
+		return node->n_type == VDIR ? 0 : EINVAL;       /* (counted when asked; EINVAL is what FileProvider takes for a file) */
+	case RW_APFSIOC_GET_SYNC_ROOT:
+	case RW_APFSIOC_NEAREST_SYNC_ROOT: {
+		uint64_t id = node->n_id, found = 0;
+
+		rw_lock_shared(rm);
+		error = apfs_fs_stat(&rm->rm_v, id, &st);
+		if (error == 0 && ap->a_command == RW_APFSIOC_GET_SYNC_ROOT) {
+			*value = (st.internal_flags & APFS_INODE_IS_SYNC_ROOT) != 0;
+		} else if (error == 0) {
+			for (int depth = 0; depth < MAXPATHLEN / 2; depth++) {
+				if (st.internal_flags & APFS_INODE_IS_SYNC_ROOT) {
+					found = id;
+					break;
+				}
+				id = st.parent;
+				if (id < APFS_ROOT_DIR_INO_NUM || apfs_fs_stat(&rm->rm_v, id, &st) != 0) {
+					break;
+				}
+			}
+			*(uint64_t *)(void *)ap->a_data = found;
+		}
+		rw_unlock_shared(rm);
+		return error;
+	}
+	case FSIOC_CAS_BSDFLAGS: {
+		/* flags changed only if they still are what the caller believes; what they were goes back (chflags0() has authorized) */
+		struct fsioc_cas_bsdflags *cas = (struct fsioc_cas_bsdflags *)(void *)ap->a_data;
+		uint32_t mask = APFS_SET_FLAGS;
+
+		rw_lock(rm);
+		if ((error = rw_may_change(rm, 0)) == 0 && (error = (node->n_gone ? ENOENT : 0)) == 0 &&
+		    (error = apfs_fs_stat(&rm->rm_v, node->n_id, &st)) == 0) {
+			cas->actual_flags = st.bsd_flags;
+			if ((cas->new_flags & ~st.bsd_flags) & UF_COMPRESSED) {
+				error = ENOTSUP;        /* (nothing here is kept compressed: apfs_rw_setattr()) */
+			} else if (cas->expected_flags == st.bsd_flags && cas->new_flags != st.bsd_flags) {
+				bzero(&a, sizeof(a));
+				a.bsd_flags = cas->new_flags;
+				rw_begin(rm);
+				if ((a.bsd_flags & UF_TRACKED) && st.docid == 0) {
+					a.docid = rw_new_docid(rm);
+					mask |= APFS_SET_DOCID;
+				}
+				error = rw_changed(rm, apfs_fs_setattr(&rm->rm_v, node->n_id, mask, &a), "changing flags");
+			}
+		}
+		rw_unlock(rm);
+		return error;
+	}
+	case RW_APFSIOC_SET_SYNC_ROOT:
+		if (!vfs_context_issuser(ap->a_context) && (error = vnode_authorize(ap->a_vp, NULLVP,
+		    KAUTH_VNODE_WRITE_ATTRIBUTES, ap->a_context)) != 0) {
+			return error;
+		}
+		rw_lock(rm);
+		error = apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+		if (error == 0 && ((st.internal_flags & APFS_INODE_IS_SYNC_ROOT) != 0) != (*value != 0) &&
+		    (error = rw_may_change(rm, 0)) == 0) {
+			bzero(&a, sizeof(a));
+			a.syncroot = *value != 0;
+			rw_begin(rm);
+			error = rw_changed(rm, apfs_fs_setattr(&rm->rm_v, node->n_id, APFS_SET_SYNCROOT, &a), "marking a sync root");
+		}
+		rw_unlock(rm);
+		return error;
+	case RW_APFSIOC_GET_DIR_STATS: {
+		struct rw_dir_stats1 *d = (struct rw_dir_stats1 *)(void *)ap->a_data;
+
+		if (node->n_type != VDIR) {
+			return EINVAL;
+		}
+		d->key = node->n_id;
+		d->generation = 0;
+		error = rw_dir_stats(rm, node->n_id, &d->count, &d->size, &d->generation, ap->a_context);
+		if ((uint32_t)d->generation == 0) {
+			d->generation = 1;      /* (some keep only its low half) */
+		}
+		return error;
 	}
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
 		*value = rm->rm_mount_time;
@@ -2192,7 +2344,11 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		rw_unlock(rm);
 		return error;
 	}
-	return apfs_ignition_ioctl(ap->a_vp, ap->a_command, ap->a_data);
+	error = apfs_ignition_ioctl(ap->a_vp, ap->a_command, ap->a_data);
+	if (error == ENOTTY) {
+		rw_unknown_ioctl(ap->a_command);
+	}
+	return error;
 }
 
 /* ---- the end of a vnode ---- */
@@ -2640,6 +2796,17 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	vfs_setextendedsecurity(mp);
 	vfs_getnewfsid(mp);
 	sp = vfs_statfs(mp);
+	{
+		/*
+		 * The partition's own number for st_dev, as APFS gives. A made-up one is above 0x7fffffff here, so below 0 as a
+		 * dev_t, and FSEvents refuses to watch such a volume for any program
+		 */
+		fsid_t id = { .val = { (int32_t)vnode_specrdev(devvp), (int32_t)((vfs_typenum(mp) & 0xff) | (rm->rm_volume << 20)) } };
+
+		if (id.val[0] > 0 && vfs_getvfs(&id) == NULL) {
+			sp->f_fsid = id;
+		}
+	}
 	sp->f_bsize = 4096;
 	sp->f_iosize = 131072;
 	sp->f_blocks = rm->rm_w.block_count;

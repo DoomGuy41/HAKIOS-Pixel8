@@ -536,6 +536,13 @@ apfs_fs_setattr(struct apfs_wvol *v, uint64_t id, uint32_t mask, const struct ap
 			VSB(v)->apfs_next_doc_id = a->docid + 1;
 		}
 	}
+	if (mask & APFS_SET_SYNCROOT) {
+		if (a->syncroot) {
+			IV(&i)->internal_flags |= APFS_INODE_IS_SYNC_ROOT;
+		} else {
+			IV(&i)->internal_flags &= ~(uint64_t)APFS_INODE_IS_SYNC_ROOT;
+		}
+	}
 	if (mask & APFS_SET_MTIME) {
 		IV(&i)->mod_time = a->mtime;
 	}

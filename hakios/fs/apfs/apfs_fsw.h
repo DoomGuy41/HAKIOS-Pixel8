@@ -72,11 +72,13 @@ const char *apfs_wvol_name(struct apfs_wvol *v);
 #define APFS_SET_PCLASS   0x100
 #define APFS_SET_GENCOUNT 0x200
 #define APFS_SET_DOCID    0x400
+#define APFS_SET_SYNCROOT 0x800
 
 struct apfs_fs_attr {
 	uint16_t mode;          /* making: the whole mode (S_IFMT and the permissions); changing: the permission bits */
 	uint32_t owner, group, bsd_flags, pclass, gencount, docid;
 	uint64_t mtime, atime, ctime, btime;    /* nanoseconds since 1970 */
+	bool     syncroot;      /* the top of what a file provider keeps in step */
 };
 
 /* What an inode says */
