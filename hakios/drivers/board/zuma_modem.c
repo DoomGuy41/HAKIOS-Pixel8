@@ -12,6 +12,12 @@
  *   5  writes  the modem's configuration space: BAR0 (the doorbell), MSI address, bus master
  *   6  writes  the program's first part (BOOT, from /private/var/hakios/modem/boot.bin) into the shared memory, its
  *              address into the mailbox, the doorbell; then the ROM's progress (boot_stage) is followed
+ *   7  writes  the link down, and up again as the modem's own program wants it: two lanes, Gen3
+ *   8  writes  the rest of the program over the shared memory's queue (MAIN, VSS, APM, the NV copies, REPLAY); then
+ *              what the modem says first is followed
+ *
+ * Files, all in /private/var/hakios/modem: boot.bin, modem.bin (Google's), nv_normal.bin, nv_protected.bin, replay.bin
+ * (copies of this phone's own), handover.bin (which board this is).
  *
  * Never touched: the phone's `efs` partition (IMEI, calibration): the kernel writes no partition but its own.
  *
@@ -74,6 +80,29 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define MB_IMG_SIZE     0x1c
 #define STAGE_DONE      0x3fffu
 #define DB_INT(n)       ((n) | 0x10000u)
+/* the shared memory's control words */
+#define SH_MAGIC        0x00
+#define SH_ACCESS       0x04
+#define SH_FMT_PTRS     0x08                    /* in and out for us to the modem, then the modem to us */
+#define SH_RAW_PTRS     0x18
+#define SH_SRINFO       0x64
+#define SH_CAPS         0x70
+#define SH_INDICATOR    0x90
+#define SH_AP2CP_MSG    0x800
+#define SH_CP2AP_MSG    0x804
+#define SH_AP2CP_STATUS 0x808
+#define SH_CP2AP_STATUS 0x80c
+#define SH_HANDOVER     0x82c
+#define MAGIC_IPC       0xaau
+#define MAGIC_BOOT      0xbdbdu
+#define RAW_TX          0x3000u
+#define RAW_TX_SIZE     0x1fd000u
+#define RAW_RX          0x200000u
+#define RAW_RX_SIZE     0x200000u
+#define CH_BOOT         0xf1
+#define LINK_HDR        12u
+#define CHUNK           0xc000u
+#define DIR             "/private/var/hakios/modem/"
 
 struct pin { uint8_t alive, bank, n; };
 static const struct pin
@@ -86,7 +115,7 @@ static volatile uint8_t *elbi, *soc, *udbg, *phy, *pcs, *dbi, *dbi2, *atu, *cfg,
 static LCK_GRP_DECLARE(modem_group, "hakios-modem");
 static LCK_MTX_DECLARE(modem_lock, &modem_group);
 static unsigned done;                           /* the last step that worked */
-static char found[1024];
+static char found[4096];
 static size_t found_n;
 
 static void say(const char *format, ...) __printflike(1, 2);
@@ -544,38 +573,80 @@ doorbell(uint32_t n)
 	return true;
 }
 
-static uint32_t
-image_load(void)
+static vnode_t
+file_open(const char *path, uint64_t *size)
 {
 	vfs_context_t ctx = vfs_context_current();
 	vnode_t vn = NULLVP;
 	struct vnode_attr va;
-	uint32_t size = 0;
-	uint8_t *data;
-	int left = 0;
 
-	if (vnode_lookup("/private/var/hakios/modem/boot.bin", 0, &vn, ctx) != 0) {
-		say("no /private/var/hakios/modem/boot.bin");
-		return 0;
+	if (vnode_lookup(path, 0, &vn, ctx) != 0) {
+		say("no %s", path);
+		return NULLVP;
 	}
 	VATTR_INIT(&va);
 	VATTR_WANTED(&va, va_data_size);
-	if (vnode_getattr(vn, &va, ctx) == 0 && va.va_data_size >= 0x1000 && va.va_data_size <= IMAGE_MAX &&
-	    (data = kalloc_data(va.va_data_size, Z_WAITOK | Z_ZERO)) != NULL) {
-		if (vn_rdwr(UIO_READ, vn, (caddr_t)data, (int)va.va_data_size, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &left,
-		    vfs_context_proc(ctx)) == 0 && left == 0) {
-			size = (uint32_t)va.va_data_size;
+	if (vnode_getattr(vn, &va, ctx) != 0) {
+		vnode_put(vn);
+		return NULLVP;
+	}
+	*size = va.va_data_size;
+	return vn;
+}
+
+static bool
+file_read(vnode_t vn, void *to, uint32_t size, uint64_t at)
+{
+	vfs_context_t ctx = vfs_context_current();
+	int left = 0;
+
+	return vn_rdwr(UIO_READ, vn, (caddr_t)to, (int)size, (off_t)at, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &left,
+	           vfs_context_proc(ctx)) == 0 && left == 0;
+}
+
+/* A whole small file into the shared memory: its size, 0 if it is not there or not of a size allowed */
+static uint32_t
+file_to_shared(const char *path, uint32_t off, uint32_t least, uint32_t most)
+{
+	uint64_t size = 0;
+	vnode_t vn = file_open(path, &size);
+	uint8_t *data;
+	bool ok = false;
+
+	if (vn == NULLVP) {
+		return 0;
+	}
+	if (size >= least && size <= most && (data = kalloc_data(size, Z_WAITOK | Z_ZERO)) != NULL) {
+		if ((ok = file_read(vn, data, (uint32_t)size, 0))) {
 			for (uint32_t i = 0; i < size; i += 4) {
 				uint32_t w = 0;
 
 				memcpy(&w, data + i, MIN(4, size - i));
-				wr(ipc, IMAGE_OFF + i, w);
+				wr(ipc, off + i, w);
 			}
 		}
-		kfree_data(data, va.va_data_size);
+		kfree_data(data, size);
 	}
 	vnode_put(vn);
-	return size;
+	return ok ? (uint32_t)size : 0;
+}
+
+/* The control words, before the modem looks at them */
+static void
+shared_init(void)
+{
+	static const uint16_t zero[] = { SH_MAGIC, SH_ACCESS, SH_FMT_PTRS, SH_FMT_PTRS + 4, SH_FMT_PTRS + 8, SH_FMT_PTRS + 12, SH_RAW_PTRS,
+		SH_RAW_PTRS + 4, SH_RAW_PTRS + 8, SH_RAW_PTRS + 12, SH_INDICATOR, 0xa0, 0xa4, 0xa8, 0xac, SH_AP2CP_MSG, SH_CP2AP_MSG,
+		SH_CP2AP_STATUS };
+
+	for (unsigned i = 0; i < sizeof(zero) / sizeof(zero[0]); i++) {
+		wr(ipc, zero[i], 0);
+	}
+	wr(ipc, SH_SRINFO, 0x400000);
+	wr(ipc, SH_CAPS, 0xa0);
+	wr(ipc, SH_AP2CP_STATUS, 2u << 14);     /* two SIMs */
+	wr(ipc, SH_ACCESS, 1);
+	wr(ipc, SH_MAGIC, MAGIC_BOOT);
 }
 
 static bool
@@ -585,7 +656,12 @@ first_part(void)
 	uint64_t at = IPC_PA + IMAGE_OFF;
 
 	say("before: stage 0x%x, error 0x%x, msi 0x%x", rd(mbox, MB_STAGE), rd(mbox, MB_ERR), rd(mbox, MB_MSI_DATA));
-	if ((size = image_load()) == 0) {
+	shared_init();
+	if (file_to_shared(DIR "handover.bin", SH_HANDOVER, 0xa1, 0xa4) == 0) {
+		say("handover.bin is needed: the modem would not know its board");
+		return false;
+	}
+	if ((size = file_to_shared(DIR "boot.bin", IMAGE_OFF, 0x1000, IMAGE_MAX)) == 0) {
 		return false;
 	}
 	wr(mbox, MB_IMG_LO, (uint32_t)at);
@@ -611,6 +687,285 @@ first_part(void)
 	return stage == STAGE_DONE;
 }
 
+static void
+link_down(void)
+{
+	unsigned i;
+
+	pin_out(P_WAKEUP, 0, 5);
+	if (link_ok()) {
+		wr(elbi, 0x06c, 1);
+		change(elbi, 0x3bc, 1, 1u << 4);
+		wr(elbi, 0x118, 1);                     /* PME_Turn_Off, then the modem's acknowledgement */
+		for (i = 0; i < 2000 && (rd(elbi, 0x000) & (1u << 29)) == 0; i++) {
+			delay(10);
+		}
+		delay(10);
+		wr(elbi, 0x118, 0);
+		for (i = 0; i < 2000 && (rd(elbi, 0x2c8) & 0x3f) != 0x15; i++) {
+			delay(10);
+		}
+		if (i == 2000) {
+			say("link down: LTSSM 0x%02x, not L2", rd(elbi, 0x2c8) & 0x3f);
+		}
+	}
+	change(elbi, 0xc00, 0x3, 0);
+	pin_out(P_PERST, 0, 0);
+	change(soc, 0x0, 0x3, 0);
+	wr(elbi, 0x054, 0);
+	change(elbi, 0x3a4, 1u << 1, 0);
+	delay(20);
+	change(elbi, 0x3a4, 0, 1u << 1);
+	phy_down_up();                          /* (off, and ready to be set again) */
+}
+
+static bool
+second_link(void)
+{
+	unsigned i;
+
+	link_down();
+	for (i = 0; i < 200 && !pin_get(P_IN_WAKEUP); i++) {
+		rest(20);
+	}
+	pins_say("link down");
+	if (!pin_get(P_IN_WAKEUP)) {
+		return false;
+	}
+	say("the modem asks for the link after %u ms", i * 20);
+	pin_out(P_WAKEUP, 1, 5);
+	if (!phy_start() || !link_train(3, 2) || !endpoint()) {
+		return false;
+	}
+	return doorbell(14);
+}
+
+/*
+ * The program's parts, by the modem's first program: words and frames through the "raw" queue, each behind a 12-byte
+ * header; a word is answered by a word
+ */
+static uint8_t *frame;
+static uint16_t frame_n;
+static uint8_t channel_n;
+
+static bool
+queue_put(const void *data, uint32_t size)
+{
+	uint32_t whole = (LINK_HDR + size + 7) & ~7u, in = rd(ipc, SH_RAW_PTRS), out, left;
+	uint16_t *h = (uint16_t *)(void *)frame;
+
+	if (data != frame + LINK_HDR) {
+		memcpy(frame + LINK_HDR, data, size);
+	}
+	memset(frame + LINK_HDR + size, 0, whole - LINK_HDR - size);
+	h[0] = 0xabcd;
+	h[1] = ++frame_n;
+	h[2] = 0xc000;                          /* a frame of its own */
+	h[3] = (uint16_t)(LINK_HDR + size);
+	frame[8] = CH_BOOT;
+	frame[9] = ++channel_n;
+	frame[10] = frame[11] = 0;
+	for (unsigned i = 0;; i++) {
+		out = rd(ipc, SH_RAW_PTRS + 4);
+		if (in >= RAW_TX_SIZE || out >= RAW_TX_SIZE || (in & 7)) {
+			say("the queue is broken: in 0x%x, out 0x%x", in, out);
+			return false;
+		}
+		left = out > in ? out - in - 8 : RAW_TX_SIZE - in + out - 8;
+		if (left >= whole) {
+			break;
+		}
+		if (i == 2000) {
+			say("the modem takes nothing: in 0x%x, out 0x%x", in, out);
+			return false;
+		}
+		rest(1);
+	}
+	for (uint32_t i = 0; i < whole; i += 8) {
+		*(volatile uint64_t *)(ipc + RAW_TX + in) = *(uint64_t *)(void *)(frame + i);
+		in = in + 8 == RAW_TX_SIZE ? 0 : in + 8;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wr(ipc, SH_RAW_PTRS, in);
+	return true;
+}
+
+static bool
+queue_word(uint32_t *word, unsigned ms)
+{
+	uint32_t in, out = rd(ipc, SH_RAW_PTRS + 12), size;
+	uint64_t h;
+	unsigned i;
+
+	for (i = 0; (in = rd(ipc, SH_RAW_PTRS + 8)) == out; i++) {
+		if (i >= 100 + ms) {
+			return false;
+		}
+		if (i < 100) {
+			delay(20);
+		} else {
+			rest(1);
+		}
+	}
+	if (in >= RAW_RX_SIZE || out >= RAW_RX_SIZE || (out & 7)) {
+		say("the modem's queue is broken: in 0x%x, out 0x%x", in, out);
+		return false;
+	}
+	h = *(volatile uint64_t *)(ipc + RAW_RX + out);
+	size = (uint32_t)(h >> 48);
+	if ((h & 0xffff) != 0xabcd || size < LINK_HDR + 4 || size > 0x1000) {
+		say("not a frame: %016llx", h);
+		return false;
+	}
+	*word = rd(ipc, RAW_RX + (out + LINK_HDR) % RAW_RX_SIZE);
+	wr(ipc, SH_RAW_PTRS + 12, (out + ((size + 7) & ~7u)) % RAW_RX_SIZE);
+	return true;
+}
+
+static bool
+ask(const char *what, const void *data, uint32_t size, uint32_t expected)
+{
+	uint32_t got = 0;
+
+	if (!queue_put(data, size)) {
+		return false;
+	}
+	if (!queue_word(&got, 8000)) {
+		say("%s: 0x%x, no answer (LTSSM 0x%02x, in 0x%x out 0x%x)", what, *(const uint32_t *)data & 0xffff, rd(elbi, 0x2c8) & 0x3f,
+		    rd(ipc, SH_RAW_PTRS), rd(ipc, SH_RAW_PTRS + 4));
+		return false;
+	}
+	if (got != expected) {
+		say("%s: 0x%x answered by 0x%x, not 0x%x", what, *(const uint32_t *)data & 0xffff, got, expected);
+		return false;
+	}
+	return true;
+}
+
+static bool
+part_send(const char *what, unsigned stage, vnode_t vn, uint64_t at, uint32_t size, bool check, uint32_t crc)
+{
+	uint32_t s = stage << 4, word = 0xa100 | s;
+	uint8_t *f = frame + LINK_HDR;
+
+	if (!ask(what, &word, 4, 0xc100 | s)) {
+		return false;
+	}
+	for (uint32_t done_n = 0, n; done_n < size; done_n += n) {
+		n = MIN(CHUNK, size - done_n);
+		if (!file_read(vn, f + 12, n, at + done_n)) {
+			say("%s: the file ends at %u", what, done_n);
+			return false;
+		}
+		((uint16_t *)(void *)f)[0] = (uint16_t)(0xa10b | s);
+		((uint16_t *)(void *)f)[1] = (uint16_t)(n + 8);
+		((uint32_t *)(void *)f)[1] = size;
+		((uint32_t *)(void *)f)[2] = done_n;
+		if (!ask(what, f, n + 12, 0xc10b | s)) {
+			say("%s: at %u of %u", what, done_n, size);
+			return false;
+		}
+	}
+	if (check) {
+		uint32_t sum[2] = { 0xa301 | s, crc };
+
+		if (!ask(what, sum, 8, 0xc300 | s)) {
+			return false;
+		}
+	}
+	word = 0xa10d | s;
+	return ask(what, &word, 4, 0xc10d | s);
+}
+
+struct toc { char name[12]; uint32_t at, load, size, crc, index; };
+
+static bool
+program(void)
+{
+	static const struct { const char *name, *path; } own[] = {
+		{ "NV_NORM", DIR "nv_normal.bin" }, { "NV_PROT", DIR "nv_protected.bin" }, { "REPLAY", DIR "replay.bin" },
+	};
+	struct toc *toc = NULL;
+	uint64_t size = 0, start = mach_absolute_time(), ns;
+	uint32_t word = 0xa00b, was;
+	vnode_t vn = file_open(DIR "modem.bin", &size);
+	bool ok = false;
+
+	if (vn == NULLVP) {
+		return false;
+	}
+	frame = kalloc_data(LINK_HDR + 12 + CHUNK + 16, Z_WAITOK | Z_ZERO);
+	toc = kalloc_data(0x200, Z_WAITOK | Z_ZERO);
+	if (frame == NULL || toc == NULL || !file_read(vn, toc, 0x200, 0) || strncmp(toc[0].name, "TOC", 12) != 0 || toc[0].size > 0x1000) {
+		say("modem.bin is not one");
+		goto out;
+	}
+	if (!ask("hello", &word, 4, 0xc00b) || !part_send("TOC", 1, vn, 0, toc[0].size, false, 0)) {
+		goto out;
+	}
+	for (unsigned i = 2; i < 16 && toc[i].name[0] != 0; i++) {
+		char name[13] = { 0 };
+		vnode_t from = vn;
+		uint64_t have = size;
+		uint32_t at = toc[i].at;
+		bool sent;
+
+		memcpy(name, toc[i].name, 12);
+		if (strcmp(name, "OFFSET") == 0 || strcmp(name, "INFO") == 0) {
+			break;                          /* (INFO is the file's version, not for the modem) */
+		}
+		for (unsigned k = 0; k < sizeof(own) / sizeof(own[0]); k++) {
+			if (strcmp(name, own[k].name) == 0) {
+				from = file_open(own[k].path, &have);
+				at = 0;
+			}
+		}
+		if (from == NULLVP || (uint64_t)at + toc[i].size > have) {
+			say("%s: no file, or too short", name);
+			if (from != NULLVP && from != vn) {
+				vnode_put(from);
+			}
+			goto out;
+		}
+		sent = part_send(name, i, from, at, toc[i].size, strcmp(name, "MAIN") == 0, toc[i].crc);
+		if (from != vn) {
+			vnode_put(from);
+		}
+		if (!sent) {
+			goto out;
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+		say("%s: %u bytes taken (%llu ms)", name, toc[i].size, ns / NSEC_PER_MSEC);
+	}
+	word = 0xa400;
+	if (!ask("end", &word, 4, 0xc400)) {
+		goto out;
+	}
+	say("the modem has its whole program");
+	ok = true;
+	was = 0;
+	for (unsigned i = 0; i < 1000; i++) {           /* what it says first */
+		word = rd(ipc, SH_CP2AP_MSG);
+		if (word != was) {
+			say("%u ms: message 0x%x, status 0x%x, MSI %u, LTSSM 0x%02x", i * 10, word, rd(ipc, SH_CP2AP_STATUS), rd(mbox, MB_MSI_DATA),
+			    rd(elbi, 0x2c8) & 0x3f);
+			was = word;
+		}
+		rest(10);
+	}
+	pins_say("after 10 s");
+out:
+	vnode_put(vn);
+	if (frame != NULL) {
+		kfree_data(frame, LINK_HDR + 12 + CHUNK + 16);
+		frame = NULL;
+	}
+	if (toc != NULL) {
+		kfree_data(toc, 0x200);
+	}
+	return ok;
+}
+
 static int
 modem_step_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -620,7 +975,7 @@ modem_step_sysctl SYSCTL_HANDLER_ARGS
 	if (error || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (want < 0 || want > 6) {
+	if (want < 0 || want > 8) {
 		return EINVAL;
 	}
 	lck_mtx_lock(&modem_lock);
@@ -636,7 +991,7 @@ modem_step_sysctl SYSCTL_HANDLER_ARGS
 		done = 0;
 	}
 	while (done < (unsigned)want) {
-		static bool (*const steps[])(void) = { look, power, phy_start, NULL, endpoint, first_part };
+		static bool (*const steps[])(void) = { look, power, phy_start, NULL, endpoint, first_part, second_link, program };
 		bool ok = done == 3 ? link_train(1, 1) : steps[done]();
 
 		if (!ok) {

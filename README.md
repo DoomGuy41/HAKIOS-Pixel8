@@ -56,7 +56,7 @@ Checked on one phone, a Pixel 8 with 128 GB.
 
 | Part | State |
 |---|---|
-| Calls, SMS, mobile data | **None yet.** The modem can be started by hand as far as the first part of its own program; it does not reach a network |
+| Calls, SMS, mobile data | **None yet.** The modem starts by hand and its own system runs; there is no SIM, network or call support yet |
 | Apple ID, App Store | The store has opened and shown its pages; Apple has since refused them (HTTP 429). **Signing in fails**, so nothing can be installed from it, and apps protected by FairPlay would not start. iMessage and FaceTime need the sign-in too |
 | Face ID, fingerprint, Secure Enclave, Apple Pay | None: that hardware is Apple's. The fingerprint reader is not driven |
 | Always-on display | Written, switched off: buggy |
