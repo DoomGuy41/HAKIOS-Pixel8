@@ -17,6 +17,9 @@
  *              what the modem says first is followed
  *   9  writes  the packets' tables, and the answers of the modem's greeting (INIT_START, PHONE_START): it is "online"
  *
+ *  10  starts  the service: a thread that takes the link down and up as the modem wants, and /dev/hakios-modem, by which
+ *              root's programs exchange frames: channel, 0, configuration (u16, 0 for a frame of its own), then the data
+ *
  * Files, all in /private/var/hakios/modem: boot.bin, modem.bin (Google's), nv_normal.bin, nv_protected.bin, replay.bin
  * (copies of this phone's own), handover.bin (which board this is).
  *
@@ -35,9 +38,13 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+#include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
 #include <sys/kauth.h>
+#include <sys/select.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
@@ -122,6 +129,8 @@ static LCK_MTX_DECLARE(modem_lock, &modem_group);
 static unsigned done;                           /* the last step that worked */
 static char found[4096];
 static size_t found_n;
+static int try_bits;                            /* 1: the link may rest (L1); 2: a long look at the start; 64: then ask why it stopped */
+static bool quiet;                              /* (the service: the link comes and goes all the time) */
 
 static void say(const char *format, ...) __printflike(1, 2);
 static void
@@ -130,6 +139,9 @@ say(const char *format, ...)
 	char line[256];
 	va_list ap;
 
+	if (quiet) {
+		return;
+	}
 	va_start(ap, format);
 	vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
@@ -646,12 +658,15 @@ shared_init(void)
 		SH_RAW_PTRS + 4, SH_RAW_PTRS + 8, SH_RAW_PTRS + 12, SH_INDICATOR, 0xa0, 0xa4, 0xa8, 0xac, SH_AP2CP_MSG, SH_CP2AP_MSG,
 		SH_CP2AP_STATUS };
 
+	for (uint32_t i = 0; i < 0x800000; i += 8) {
+		*(volatile uint64_t *)(ipc + i) = 0;
+	}
 	for (unsigned i = 0; i < sizeof(zero) / sizeof(zero[0]); i++) {
 		wr(ipc, zero[i], 0);
 	}
 	wr(ipc, SH_SRINFO, 0x400000);
 	wr(ipc, SH_CAPS, 0xa0);
-	wr(ipc, SH_AP2CP_STATUS, 2u << 14);     /* two SIMs */
+	wr(ipc, SH_AP2CP_STATUS, 1u << 14);     /* SIMs less one; with 2 its SIM driver stops it ("Invalid SIM Context") */
 	wr(ipc, SH_ACCESS, 1);
 	wr(ipc, SH_MAGIC, MAGIC_BOOT);
 }
@@ -951,7 +966,7 @@ program(void)
 	say("the modem has its whole program");
 	ok = true;
 	was = 0;
-	for (unsigned i = 0; i < 1000; i++) {           /* what it says first */
+	for (unsigned i = 0; i < 300 && was != 0xc1; i++) {     /* what it says first */
 		word = rd(ipc, SH_CP2AP_MSG);
 		if (word != was) {
 			say("%u ms: message 0x%x, status 0x%x, MSI %u, LTSSM 0x%02x", i * 10, word, rd(ipc, SH_CP2AP_STATUS), rd(mbox, MB_MSI_DATA),
@@ -960,7 +975,7 @@ program(void)
 		}
 		rest(10);
 	}
-	pins_say("after 10 s");
+	pins_say("started");
 out:
 	vnode_put(vn);
 	if (frame != NULL) {
@@ -1028,40 +1043,135 @@ command(uint32_t c)
 	return doorbell(0);
 }
 
-/* Frames the modem has put into one of its two queues: said, then given back */
-static unsigned
-frames_seen(const char *what, uint32_t ptrs, uint32_t buf, uint32_t size, unsigned *n)
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, modem_try, CTLFLAG_RW | CTLFLAG_LOCKED, &try_bits, 0, "");
+
+/* The link's own rest (ASPM L1 and its substates), as Android allows it once the modem is started. */
+static void
+link_rest(bool allow)
 {
-	uint32_t in = rd(ipc, ptrs + 8), out = rd(ipc, ptrs + 12);
-	unsigned got = 0;
+	uint32_t cap = 0;
 
-	while (in < size && out < size && in != out) {
-		uint32_t w[8], len;
-
-		for (unsigned i = 0; i < 8; i++) {
-			w[i] = rd(ipc, buf + (out + 4 * i) % size);
-		}
-		len = w[1] >> 16;
-		if ((w[0] & 0xffff) != 0xabcd || len < LINK_HDR) {
-			say("%s: not a frame: %08x %08x", what, w[0], w[1]);
-			wr(ipc, ptrs + 12, in);
+	for (uint32_t c = 0x100, i = 0; c >= 0x100 && i < 32; c = rd(cfg, c) >> 20, i++) {
+		if ((rd(cfg, c) & 0xffff) == 0x1e) {
+			cap = c;
 			break;
 		}
-		if ((*n)++ < 24) {
-			say("%s: channel %u, %u bytes: %08x %08x %08x %08x", what, w[2] & 0xff, len - LINK_HDR, w[3], w[4], w[5], w[6]);
-		}
-		out = (out + ((len + 7) & ~7u)) % size;
-		wr(ipc, ptrs + 12, out);
-		got++;
 	}
-	return got;
+	if (cap == 0) {
+		say("no L1 substates at the modem");
+		return;
+	}
+	if (allow) {
+		change(dbi, 0x168, 0, 0x20u << 8 | 0xf);
+		wr(dbi, 0x16c, 0xa1);
+		wr(dbi, 0x70 + 0x28, 1u << 10);
+		change(cfg, 0x70 + 0x28, 0, 1u << 10);
+		wr(cfg, cap + 0xc, 0xa1);
+		change(cfg, 0x70c, 0x7u << 27, 0x7u << 27);
+		change(cfg, cap + 0x8, 0, 0xf);
+		change(dbi, 0x70 + 0x10, 0x3, 1u << 6 | 0x2);
+		change(cfg, 0x70 + 0x10, 0x2, 1u << 6 | 1u << 8 | 0x2);
+	} else {
+		change(cfg, 0x70 + 0x10, 0x3, 0);
+		change(dbi, 0x70 + 0x10, 0x3, 0);
+		change(cfg, cap + 0x8, 0xf, 0);
+		change(dbi, 0x168, 0xf, 0);
+	}
+	say("L1 substates at 0x%x: ours 0x%x 0x%x, its 0x%x 0x%x", cap, rd(dbi, 0x168), rd(dbi, 0x80), rd(cfg, cap + 8), rd(cfg, 0x80));
+}
+
+/* The next frame's data, in bytes. */
+static uint32_t
+queue_bytes(uint8_t *to, uint32_t max, unsigned ms)
+{
+	for (unsigned i = 0; i < ms; i++, rest(1)) {
+		uint32_t in = rd(ipc, SH_RAW_PTRS + 8), out = rd(ipc, SH_RAW_PTRS + 12), size;
+
+		if (in == out || in >= RAW_RX_SIZE || out >= RAW_RX_SIZE) {
+			continue;
+		}
+		size = rd(ipc, RAW_RX + (out + 4) % RAW_RX_SIZE) >> 16;
+		if (size < LINK_HDR || size > 0x1000) {
+			say("not a frame: 0x%x 0x%x", rd(ipc, RAW_RX + out), rd(ipc, RAW_RX + (out + 4) % RAW_RX_SIZE));
+			return 0;
+		}
+		for (uint32_t k = LINK_HDR; k < size; k += 4) {
+			uint32_t w = rd(ipc, RAW_RX + (out + k) % RAW_RX_SIZE);
+
+			if (k - LINK_HDR + 4 <= max) {
+				memcpy(to + k - LINK_HDR, &w, 4);
+			}
+		}
+		wr(ipc, SH_RAW_PTRS + 12, (out + ((size + 7) & ~7u)) % RAW_RX_SIZE);
+		return size - LINK_HDR;
+	}
+	return 0;
+}
+
+/* Why it stopped: it keeps its memory over a warm reset, and its first part, told by a pin that it is to report, answers. */
+static bool
+reason(void)
+{
+	uint32_t word = 0xa00d, n;
+	uint8_t *text = kalloc_data(0x1000, Z_WAITOK | Z_ZERO);
+	bool ok = false;
+
+	frame = kalloc_data(LINK_HDR + 12 + CHUNK + 16, Z_WAITOK | Z_ZERO);
+	link_down();
+	wr(mbox, MB_STAGE, 0);
+	wr(mbox, MB_ERR, 0);
+	pin_out(P_DUMP, 1, 0);
+	pin_out(P_PM_WRST, 1, 5);
+	pin_out(P_CP_WRST, 0, 0);
+	for (unsigned i = 0; i < 20 && pin_get(P_IN_WRST); i++) {
+		rest(1);
+	}
+	pin_out(P_PM_WRST, 0, 5);
+	pin_out(P_CP_WRST, 1, 45);
+	pin_out(P_AP_ACTIVE, 1, 100);
+	found_n = 0;
+	if (!phy_start() || !link_train(1, 1) || !endpoint() || !first_part() || !second_link()) {
+		goto out;
+	}
+	if (!ask("ready", &word, 4, 0xc00d)) {
+		goto out;
+	}
+	word = 0xa200;
+	if (!queue_put(&word, 4)) {
+		goto out;
+	}
+	for (unsigned f = 0; f < 3; f++) {
+		if ((n = queue_bytes(text, 0xffc, 2000)) == 0) {
+			break;
+		}
+		say("report: %u bytes, %08x %08x %08x %08x", n, ((uint32_t *)(void *)text)[0], ((uint32_t *)(void *)text)[1],
+		    ((uint32_t *)(void *)text)[2], ((uint32_t *)(void *)text)[3]);
+		for (uint32_t i = 0, from = 0; i <= MIN(n, 0xffcu); i++) {
+			bool plain = i < n && text[i] >= 32 && text[i] < 127;
+
+			if (!plain || i - from >= 180) {
+				if (i - from >= 4) {
+					say("  +%u \"%.*s\"", from, (int)(i - from), (char *)text + from);
+				}
+				from = plain ? i : i + 1;
+			}
+		}
+		ok = true;
+	}
+out:
+	pin_out(P_DUMP, 0, 0);
+	kfree_data(text, 0x1000);
+	kfree_data(frame, LINK_HDR + 12 + CHUNK + 16);
+	frame = NULL;
+	return ok;
 }
 
 static bool
 online(void)
 {
-	uint32_t word = 0, was = 0;
-	unsigned state = 0, n = 0, pin = 2;
+	uint32_t word = 0;
+	unsigned state = 0;
 
 	if ((rd(ipc, SH_CP2AP_MSG) & 0xff) != 0xc1) {
 		say("the modem says 0x%x, not INIT_START", rd(ipc, SH_CP2AP_MSG));
@@ -1074,13 +1184,34 @@ online(void)
 		return false;
 	}
 	say("INIT_START answered");
-	for (unsigned i = 0; i < 1500; i++) {
+	uint32_t seen[15] = { 0 }, now[15];
+	uint64_t start = mach_absolute_time(), ns;
+
+	wr(mbox, MB_MSI_DATA, 0xffffffff);
+	for (unsigned lines = 0;;) {
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+		if (ns > ((try_bits & 2) ? 5500000000ull : 600000000ull)) {
+			break;
+		}
 		word = rd(ipc, SH_CP2AP_MSG);
-		if (word != was || (unsigned)pin_get(P_IN_WAKEUP) != pin) {
-			pin = (unsigned)pin_get(P_IN_WAKEUP);
-			say("%u ms: message 0x%x, status 0x%x, MSI %u, active %d, wakeup %u, LTSSM 0x%02x", i * 10, word, rd(ipc, SH_CP2AP_STATUS),
-			    rd(mbox, MB_MSI_DATA), pin_get(P_IN_ACTIVE), pin, rd(elbi, 0x2c8) & 0x3f);
-			was = word;
+		if (word != 0) {
+			wr(ipc, SH_CP2AP_MSG, 0);
+		}
+		now[0] = (uint32_t)(pin_get(P_IN_PS_HOLD) << 3 | pin_get(P_IN_WAKEUP) << 2 | pin_get(P_IN_ACTIVE) << 1 | pin_get(P_IN_WRST));
+		now[1] = word ? word : seen[1];
+		now[2] = rd(ipc, SH_CP2AP_STATUS);
+		now[3] = rd(mbox, MB_MSI_DATA);
+		now[4] = rd(elbi, 0x2c8) & 0x3f;
+		now[4] = now[4] >= 0x11 && now[4] <= 0x14 ? 0x11 : now[4];
+		for (unsigned k = 0; k < 8; k++) {
+			now[5 + k] = rd(ipc, SH_FMT_PTRS + 4 * k);
+		}
+		now[13] = rd(ipc, SH_MAGIC);
+		now[14] = rd(pkt, 4 + 16);
+		if ((memcmp(now, seen, sizeof(now)) != 0 || word != 0) && lines++ < 30) {
+			say("%llu us: ps_hold/wakeup/active/wrst %x, message %x%s, status %x, MSI %x, LTSSM %x, fmt %x %x %x %x raw %x %x %x %x, magic %x, dl %x", ns / 1000,
+			    now[0], now[1], word ? " new" : "", now[2], now[3], now[4], now[5], now[6], now[7], now[8], now[9], now[10], now[11], now[12], now[13], now[14]);
+			memcpy(seen, now, sizeof(now));
 		}
 		if ((word & 0xff) == 0xc8 && state == 0) {
 			say("PHONE_START: the modem can 0x%x 0x%x", rd(ipc, 0xa4), rd(ipc, 0xac));
@@ -1089,25 +1220,323 @@ online(void)
 			}
 			wr(ipc, SH_MAGIC, MAGIC_IPC);
 			wr(ipc, SH_ACCESS, 1);
+			state = 1;
 			if (!command(2)) {
 				return false;
 			}
-			state = 1;
 			say("INIT_END said: ONLINE");
+			if (try_bits & 1) {
+				link_rest(true);
+			}
 		}
 		if ((word & 0xff) == 0xc7 || (word & 0xff) == 0xc9) {
 			say("the modem crashed");
+			break;
+		}
+		delay(200);
+		if (ns % 4 == 0) {
+			rest(1);
+		}
+	}
+	return (try_bits & 64) ? reason() : state != 0;
+}
+
+/* The service */
+#define FRAME_MAX       2048u                   /* with its header */
+#define FRAMES          256u
+struct ring { uint32_t ptrs, tx, tx_size, rx, rx_size, mask; };
+static const struct ring fmt_ring = { SH_FMT_PTRS, 0x1000, 0x1000, 0x2000, 0x1000, 2 };
+static const struct ring raw_ring = { SH_RAW_PTRS, RAW_TX, RAW_TX_SIZE, RAW_RX, RAW_RX_SIZE, 1 };
+struct in_frame { uint32_t size; uint8_t data[FRAME_MAX]; };
+static struct in_frame *in_frames;
+static unsigned in_head, in_tail;
+static struct selinfo in_select;
+static bool serving, linked, owed, opened;
+static unsigned inactive;
+static uint16_t frame_count[256];
+static uint8_t channel_count[256];
+static uint64_t n_in, n_out, n_up, n_down, n_lost, n_failed;
+
+static const struct ring *
+ring_of(uint8_t channel)
+{
+	return channel >= 245 || (channel >= 129 && channel <= 136) ? &fmt_ring : &raw_ring;
+}
+
+static bool
+ring_waits(const struct ring *r)
+{
+	return rd(ipc, r->ptrs) != rd(ipc, r->ptrs + 4);
+}
+
+static void
+ring_take(const struct ring *r)
+{
+	uint32_t in = rd(ipc, r->ptrs + 8), out = rd(ipc, r->ptrs + 12);
+
+	while (in < r->rx_size && out < r->rx_size && in != out) {
+		uint32_t w0 = rd(ipc, r->rx + out), w1 = rd(ipc, r->rx + (out + 4) % r->rx_size), w2 = rd(ipc, r->rx + (out + 8) % r->rx_size);
+		uint32_t size = w1 >> 16, have = (in + r->rx_size - out) % r->rx_size;
+
+		if ((w0 & 0xffff) != 0xabcd || size < LINK_HDR || size > FRAME_MAX || size > have) {
+			printf("zmodem: not a frame: %08x %08x %08x\n", w0, w1, w2);
+			wr(ipc, r->ptrs + 12, in);
+			return;
+		}
+		if (in_head - in_tail < FRAMES) {
+			struct in_frame *f = &in_frames[in_head % FRAMES];
+
+			f->data[0] = (uint8_t)w2;
+			f->data[1] = 0;
+			f->data[2] = (uint8_t)w1;
+			f->data[3] = (uint8_t)(w1 >> 8);
+			f->size = 4 + size - LINK_HDR;
+			for (uint32_t i = LINK_HDR; i < size; i += 4) {
+				uint32_t w = rd(ipc, r->rx + (out + i) % r->rx_size);
+
+				memcpy(f->data + 4 + i - LINK_HDR, &w, MIN(4, size - i));
+			}
+			in_head++;
+			n_in++;
+		} else {
+			n_lost++;
+		}
+		out = (out + ((size + 7) & ~7u)) % r->rx_size;
+		wr(ipc, r->ptrs + 12, out);
+	}
+}
+
+static bool
+link_up(void)
+{
+	pin_out(P_WAKEUP, 1, 5);
+	return phy_start() && link_train(3, 2) && endpoint() && doorbell(14);
+}
+
+static void
+service(void)
+{
+	bool theirs = pin_get(P_IN_WAKEUP), ours = ring_waits(&fmt_ring) || ring_waits(&raw_ring);
+	unsigned was = in_head;
+
+	if (pin_get(P_IN_ACTIVE)) {
+		inactive = 0;
+	} else if (++inactive > 5) {            /* low: it has crashed (step 9 with modem_try 64 asks it why) */
+		serving = false;
+		printf("zmodem: the modem has stopped: message 0x%x\n", rd(ipc, SH_CP2AP_MSG));
+		return;
+	}
+	if (theirs && !linked) {
+		if ((linked = link_up())) {
+			n_up++;
+		} else {
+			n_failed++;
+		}
+	} else if (!theirs && linked && !ours && !owed) {
+		rest(10);
+		if (!pin_get(P_IN_WAKEUP)) {
+			link_down();
+			linked = false;
+			n_down++;
+		}
+	} else if (!theirs && !linked && (ours || owed)) {
+		pin_out(P_WAKEUP, 1, 0);        /* it wakes, and says so by its own pin */
+	}
+	if (linked && owed && doorbell(0)) {
+		owed = false;
+	}
+	ring_take(&fmt_ring);
+	ring_take(&raw_ring);
+	if (in_head != was) {
+		wakeup(&in_head);
+		selwakeup(&in_select);
+	}
+}
+
+static void
+modem_thread(__unused void *arg, __unused wait_result_t w)
+{
+	for (;;) {
+		lck_mtx_lock(&modem_lock);
+		if (serving) {
+			quiet = true;
+			service();
+			quiet = false;
+		}
+		lck_mtx_unlock(&modem_lock);
+		rest(!serving ? 500 : linked ? 4 : 20);
+	}
+}
+
+static int
+modem_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	int error = 0;
+
+	lck_mtx_lock(&modem_lock);
+	if (!serving) {
+		error = ENXIO;
+	} else if (opened) {
+		error = EBUSY;
+	} else {
+		opened = true;                  /* (what came before is kept: the modem speaks first) */
+	}
+	lck_mtx_unlock(&modem_lock);
+	return error;
+}
+
+static int
+modem_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	lck_mtx_lock(&modem_lock);
+	opened = false;
+	lck_mtx_unlock(&modem_lock);
+	return 0;
+}
+
+static int
+modem_read(__unused dev_t dev, struct uio *uio, int flags)
+{
+	struct in_frame *f = kalloc_data(sizeof(*f), Z_WAITOK);
+	int error = 0;
+
+	if (f == NULL) {
+		return ENOMEM;
+	}
+	lck_mtx_lock(&modem_lock);
+	while (in_head == in_tail && error == 0) {
+		error = !serving ? ENXIO : (flags & FNONBLOCK) ? EAGAIN : msleep(&in_head, &modem_lock, PZERO | PCATCH, "modemrd", NULL);
+	}
+	if (error == 0) {
+		if (uio_resid(uio) < (user_ssize_t)in_frames[in_tail % FRAMES].size) {
+			error = EMSGSIZE;
+		} else {
+			memcpy(f, &in_frames[in_tail % FRAMES], sizeof(*f));
+			in_tail++;
+		}
+	}
+	lck_mtx_unlock(&modem_lock);
+	if (error == 0) {
+		error = uiomove((caddr_t)f->data, (int)f->size, uio);
+	}
+	kfree_data(f, sizeof(*f));
+	return error;
+}
+
+static int
+modem_write(__unused dev_t dev, struct uio *uio, __unused int flags)
+{
+	uint32_t size = (uint32_t)uio_resid(uio), whole, in, out;
+	const struct ring *r;
+	uint8_t *f, channel;
+	uint16_t *h, configuration;
+	int error;
+
+	if (uio_resid(uio) < 5 || uio_resid(uio) > FRAME_MAX - LINK_HDR + 4) {
+		return EINVAL;
+	}
+	/* the user's 4 bytes end where the data begins: the header is 12, with 8 before them */
+	if ((f = kalloc_data(FRAME_MAX + 16, Z_WAITOK | Z_ZERO)) == NULL) {
+		return ENOMEM;
+	}
+	if ((error = uiomove((caddr_t)f + 8, (int)size, uio)) != 0) {
+		kfree_data(f, FRAME_MAX + 16);
+		return error;
+	}
+	h = (uint16_t *)(void *)f;
+	channel = f[8];
+	configuration = h[5] ? h[5] : 0xc000;
+	size += 8;
+	whole = (size + 7) & ~7u;
+	r = ring_of(channel);
+	lck_mtx_lock(&modem_lock);
+	h[0] = 0xabcd;
+	h[1] = ++frame_count[channel];
+	h[2] = configuration;
+	h[3] = (uint16_t)size;
+	f[8] = channel;
+	f[9] = ++channel_count[channel];
+	f[10] = f[11] = 0;
+	in = rd(ipc, r->ptrs);
+	out = rd(ipc, r->ptrs + 4);
+	if (!serving) {
+		error = ENXIO;
+	} else if (channel == 0 || channel == CH_BOOT || in >= r->tx_size || out >= r->tx_size || (in & 7)) {
+		error = EIO;
+	} else if ((out > in ? out - in : r->tx_size - in + out) - 1 < whole) {
+		error = EAGAIN;
+	} else {
+		for (uint32_t i = 0; i < whole; i += 8) {
+			*(volatile uint64_t *)(ipc + r->tx + in) = *(uint64_t *)(void *)(f + i);
+			in = (in + 8) % r->tx_size;
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		wr(ipc, r->ptrs, in);
+		wr(ipc, SH_AP2CP_MSG, 0x80 | r->mask);
+		quiet = true;
+		owed = !linked || !doorbell(0);
+		quiet = false;
+		n_out++;
+	}
+	lck_mtx_unlock(&modem_lock);
+	kfree_data(f, FRAME_MAX + 16);
+	return error;
+}
+
+static int
+modem_select(__unused dev_t dev, int which, void *wql, struct proc *p)
+{
+	int ready = 1;
+
+	if (which == FREAD) {
+		lck_mtx_lock(&modem_lock);
+		ready = in_head != in_tail || !serving;
+		if (!ready) {
+			selrecord(p, &in_select, wql);
+		}
+		lck_mtx_unlock(&modem_lock);
+	}
+	return ready;
+}
+
+static const struct cdevsw modem_cdevsw = {
+	.d_open = modem_open, .d_close = modem_close, .d_read = modem_read, .d_write = modem_write, .d_ioctl = eno_ioctl,
+	.d_stop = eno_stop, .d_reset = eno_reset, .d_select = modem_select, .d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+static bool
+service_start(void)
+{
+	static bool made;
+	thread_t thread;
+	int major;
+
+	if (!made) {
+		if (in_frames == NULL && (in_frames = kalloc_data(FRAMES * sizeof(*in_frames), Z_WAITOK | Z_ZERO)) == NULL) {
 			return false;
 		}
-		if (state == 1) {
-			(void)frames_seen("fmt", SH_FMT_PTRS, 0x2000, 0x1000, &n);
-			(void)frames_seen("raw", SH_RAW_PTRS, RAW_RX, RAW_RX_SIZE, &n);
+		if ((major = cdevsw_add(-1, &modem_cdevsw)) < 0 ||
+		    devfs_make_node(makedev(major, 0), DEVFS_CHAR, 0 /* root */, GID_WHEEL, 0600, "hakios-modem") == NULL ||
+		    kernel_thread_start(modem_thread, NULL, &thread) != KERN_SUCCESS) {
+			say("no /dev/hakios-modem");
+			return false;
 		}
-		rest(10);
+		thread_set_thread_name(thread, "zuma_modem_thread");
+		thread_deallocate(thread);
+		made = true;
 	}
-	pins_say("after 15 s");
-	say("%u frames", n);
-	return state == 1;
+	in_head = in_tail = 0;
+	memset(frame_count, 0, sizeof(frame_count));
+	memset(channel_count, 0, sizeof(channel_count));
+	linked = link_ok() && pin_get(P_IN_WAKEUP);
+	owed = false;
+	inactive = 0;
+	serving = true;
+	say("/dev/hakios-modem, link %s", linked ? "up" : "down");
+	if (!linked) {
+		link_down();
+	}
+	return true;
 }
 
 static int
@@ -1119,13 +1548,15 @@ modem_step_sysctl SYSCTL_HANDLER_ARGS
 	if (error || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (want < 0 || want > 9) {
+	if (want < 0 || want > 10) {
 		return EINVAL;
 	}
 	lck_mtx_lock(&modem_lock);
 	found_n = 0;
 	found[0] = 0;
 	if (want == 0) {
+		serving = false;
+		wakeup(&in_head);
 		if (pins[0] != NULL) {
 			wr(elbi, 0x054, 0);
 			pin_out(P_PERST, 0, 0);
@@ -1135,7 +1566,7 @@ modem_step_sysctl SYSCTL_HANDLER_ARGS
 		done = 0;
 	}
 	while (done < (unsigned)want) {
-		static bool (*const steps[])(void) = { look, power, phy_start, NULL, endpoint, first_part, second_link, program, online };
+		static bool (*const steps[])(void) = { look, power, phy_start, NULL, endpoint, first_part, second_link, program, online, service_start };
 		bool ok = done == 3 ? link_train(1, 1) : steps[done]();
 
 		if (!ok) {
@@ -1153,7 +1584,16 @@ static int
 modem_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(arg1, arg2, oidp)
-	return SYSCTL_OUT(req, found, strlen(found) + 1);
+	char now[400];
+	int error;
+
+	snprintf(now, sizeof(now), "service %d, link %s: frames in %llu, out %llu, lost %llu; link up %llu, down %llu, failed %llu; "
+	    "active %d, wakeup %d, wrst %d, message 0x%x, status 0x%x, fmt %x %x %x %x\n", serving,
+	    linked ? "up" : "down", n_in, n_out, n_lost, n_up, n_down, n_failed, pins[1] ? pin_get(P_IN_ACTIVE) : -1,
+	    pins[1] ? pin_get(P_IN_WAKEUP) : -1, pins[1] ? pin_get(P_IN_WRST) : -1, ipc ? rd(ipc, SH_CP2AP_MSG) : 0,
+	    ipc ? rd(ipc, SH_CP2AP_STATUS) : 0, ipc ? rd(ipc, 8) : 0, ipc ? rd(ipc, 12) : 0, ipc ? rd(ipc, 16) : 0, ipc ? rd(ipc, 20) : 0);
+	error = SYSCTL_OUT(req, now, strlen(now));
+	return error ? error : SYSCTL_OUT(req, found, strlen(found) + 1);
 }
 
 SYSCTL_DECL(_kern_hakios);
