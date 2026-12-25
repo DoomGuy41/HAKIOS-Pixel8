@@ -54,6 +54,10 @@ void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
 void hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu);
 /* Make en1 on the IPA's data path once hakios_ipa_data_setup() has succeeded. */
 void hakios_cell_attach(void);
+/* The same interface on another modem's driver (zuma_modem.c): transmit takes one IPv4 packet (copied; false: dropped). */
+void hakios_cell_attach_to(bool (*transmit)(const void *packet, size_t length));
+/* and a packet that modem has received. */
+void hakios_cell_input(const uint8_t *packet, size_t length);
 
 #endif /* KERNEL */
 #endif /* _SYS_HAKIOS_IPA_H_ */

@@ -56,7 +56,7 @@ Checked on one phone, a Pixel 8 with 128 GB.
 
 | Part | State |
 |---|---|
-| Calls, SMS, mobile data | **None in iOS yet.** Started by hand, the modem takes the SIM's code, registers on the operator's 4G network and opens internet and IMS (VoLTE) connections; registering for VoLTE is in progress. Nothing of it reaches iOS yet |
+| Calls, SMS, mobile data | **Not usable in iOS yet; works by hand from the PC** (`tools/modem/start.sh`, not started by the installed system). The modem takes the SIM's code and registers on 4G; **4G data reaches iOS as an interface (61-73 Mbit/s, IPv4)**; VoLTE registers, test calls connect and SMS arrive, but the call's sound, the Phone and Messages apps and the signal bars are not there. LTE band 7 fails from idle on the one network tried and is excluded; 5G not seen yet |
 | Apple ID, App Store | The store has opened and shown its pages; Apple has since refused them (HTTP 429). **Signing in fails**, so nothing can be installed from it, and apps protected by FairPlay would not start. iMessage and FaceTime need the sign-in too |
 | Face ID, fingerprint, Secure Enclave, Apple Pay | None: that hardware is Apple's. The fingerprint reader is not driven |
 | Always-on display | Written, switched off: buggy |

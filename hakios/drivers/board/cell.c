@@ -44,6 +44,7 @@ static struct {
 	uint64_t        arp, dhcp, to_modem, from_modem, dropped_out, dropped_in, not_ip4;
 } cell_count;
 static bool cell_attached, cell_trace;
+static bool (*cell_path)(const void *packet, size_t length);     /* a modem that is not behind the IPA */
 
 static inline uint32_t
 get32(const uint8_t *p)
@@ -292,7 +293,8 @@ cell_transmit(mbuf_t packet, size_t length)
 			cell_count.dropped_out++;       /* (a release, say, or no session yet: not the modem's either) */
 		}
 	} else if (type == 0x0800) {
-		ok = session.up && cell_routed(frame, length) && hakios_ipa_transmit(CELL_MUX, frame + 14, length - 14);
+		ok = session.up && cell_routed(frame, length) &&
+		    (cell_path != NULL ? cell_path(frame + 14, length - 14) : hakios_ipa_transmit(CELL_MUX, frame + 14, length - 14));
 		if (ok) {
 			cell_count.to_modem++;
 		} else {
@@ -374,6 +376,30 @@ static struct hakios_net_link cell_link = {
 	.transmit = cell_transmit,
 	.poll = cell_poll,
 };
+
+static struct hakios_net_link cell_path_link = {
+	.name = "the modem",
+	.unit = CELL_UNIT,
+	.address = { 0x02, 0x68, 0x61, 0x6b, 0x69, 0x01 },
+	.wireless = false,
+	.up = false,
+	.transmit = cell_transmit,
+};
+
+void
+hakios_cell_attach_to(bool (*transmit)(const void *packet, size_t length))
+{
+	if (!cell_attached) {
+		cell_path = transmit;
+		cell_attached = hakios_net_attach(&cell_path_link);
+	}
+}
+
+void
+hakios_cell_input(const uint8_t *packet, size_t length)
+{
+	cell_receive(CELL_MUX, packet, length);
+}
 
 void
 hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu)

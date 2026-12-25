@@ -48,6 +48,7 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
+#include <sys/board/ipa.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
 
@@ -77,7 +78,8 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define IPC_SIZE        0x800000u
 #define MBOX_PA         0xf6200000ULL
 #define PKT_PA          0xe8000000ULL           /* the modem has it at 0x20000000 */
-#define PKT_TABLES      0x100000u               /* mapped: what is before the buffers */
+#define PKT_SIZE        0x2000000u
+#define PKT_TABLES      0x100000u               /* what is before the buffers */
 #define PKT_UL          0x1c00000u
 #define PKT_CP          0x20000000u
 #define IMAGE_OFF       0x10000u                /* legacy_raw_buffer_offset (0x3000) rounded up to 64 KB */
@@ -251,8 +253,8 @@ look(void)
 	MAP(mbox, MBOX_PA, 0x1000);
 	MAP(ipc, IPC_PA, IPC_SIZE);
 	MAP(sysmmu, SYSMMU_PA, 0x1000);
-	MAP(pkt, PKT_PA, PKT_TABLES);
-	MAP(pkt_ul, PKT_PA + PKT_UL, 0x90000);
+	MAP(pkt, PKT_PA, PKT_SIZE);
+	pkt_ul = pkt != NULL ? pkt + PKT_UL : NULL;
 	pins_say("as found");
 	say("HSI1 0x%x, PHY isolation 0x%x, pin functions gph0 %04x gph1 %08x", pd, pmu_read(PMU_PHY), rd(pins[0], 0) & 0xffff, rd(pins[0], 0x20));
 	return true;
@@ -1243,7 +1245,7 @@ online(void)
 
 /* The service */
 #define FRAME_MAX       2048u                   /* with its header */
-#define FRAMES          256u
+#define FRAMES          512u
 struct ring { uint32_t ptrs, tx, tx_size, rx, rx_size, mask; };
 static const struct ring fmt_ring = { SH_FMT_PTRS, 0x1000, 0x1000, 0x2000, 0x1000, 2 };
 static const struct ring raw_ring = { SH_RAW_PTRS, RAW_TX, RAW_TX_SIZE, RAW_RX, RAW_RX_SIZE, 1 };
@@ -1306,6 +1308,159 @@ ring_take(const struct ring *r)
 	}
 }
 
+/*
+ * Packets. From the modem: it fills the buffer of the descriptor at "rear" (+8 length, +13 the session's channel, status
+ * 1 = done) and moves rear; we take them and move "fore", up to which the buffers are its. To it: a descriptor of 32
+ * bytes per packet (+0 size and +4 the packet's size, both with 76 more, +8 address, +16 "last", +21 the channel), fore,
+ * and doorbell 0 as for frames. Connection N has channel 180 + N. The packets of the one the user set (modem_net) are en1's
+ * (board/cell.c); another's are records of its channel on /dev/hakios-modem, with configuration d000.
+ */
+#define CH_PACKETS      181u
+#define CH_PACKETS_N    30u
+#define UL_PADDING      76u
+static uint32_t dl_done[DL_QUEUES];
+static uint64_t n_dl, n_ul, n_ul_lost;
+static uint8_t net_channel;
+static uint32_t net_packet[FRAME_MAX / 4];
+
+static bool
+packets_wait(void)
+{
+	uint32_t info = 8 + 20;
+
+	return rd(pkt_ul, info + 12) != rd(pkt_ul, info + 16);
+}
+
+static void
+packets_take(void)
+{
+	for (uint32_t q = 0; q < DL_QUEUES; q++) {
+		uint32_t info = 4 + 20 * q, rear = rd(pkt, info + 16), done_q = dl_done[q], at = done_q;
+
+		if (rear >= DL_N || rear == done_q) {
+			continue;
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		for (unsigned i = 0; at != rear && i < 256; i++) {
+			uint32_t desc = 0x1000 + 16 * (q * DL_N + at), w2 = rd(pkt, desc + 8), w3 = rd(pkt, desc + 12), size = w2 & 0xffff;
+			uint32_t from = 0x100000 + q * DL_EACH + at * DL_BUF;
+
+			if (net_channel != 0 && (uint8_t)(w3 >> 16) == net_channel && size > 0 && size <= sizeof(net_packet)) {
+				for (uint32_t k = 0; k < size; k += 4) {
+					net_packet[k / 4] = rd(pkt, from + k);
+				}
+				hakios_cell_input((const uint8_t *)net_packet, size);
+				n_dl++;
+			} else if (size > 0 && size <= FRAME_MAX - 8 && in_head - in_tail < FRAMES) {
+				struct in_frame *f = &in_frames[in_head % FRAMES];
+
+				f->data[0] = (uint8_t)(w3 >> 16);
+				f->data[1] = 0;
+				f->data[2] = (uint8_t)q;
+				f->data[3] = 0xd0;
+				f->size = 4 + size;
+				for (uint32_t k = 0; k < size; k += 4) {
+					uint32_t w = rd(pkt, from + k);
+
+					memcpy(f->data + 4 + k, &w, MIN(4, size - k));
+				}
+				in_head++;
+				n_dl++;
+			} else {
+				n_lost++;
+			}
+			*(volatile uint64_t *)(pkt + desc) = (uint64_t)(PKT_CP + from) | (uint64_t)((at == 0 ? 0x80 : 0) | (at == DL_N - 1 ? 0x08 : 0)) << 40;
+			at = (at + 1) % DL_N;
+		}
+		dl_done[q] = at;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		wr(pkt, info + 12, (at + DL_N - 1) % DL_N);
+	}
+}
+
+/* (modem_lock) */
+static int
+packet_give(uint8_t channel, const uint8_t *data, uint32_t size)
+{
+	uint32_t info = 8 + 20, n = UL_EACH / 2048, fore = rd(pkt_ul, info + 12), rear = rd(pkt_ul, info + 16);
+	uint32_t desc = 0x1000 + 32 * (UL_EACH / 1024 + fore), to = 0x90000 + UL_EACH + fore * 2048;
+
+	if (fore >= n || rear >= n || size == 0 || size + UL_PADDING > 2048) {
+		return EIO;
+	}
+	if ((fore + 1) % n == rear) {
+		return EAGAIN;
+	}
+	for (uint32_t k = 0; k < size; k += 4) {
+		uint32_t w = 0;
+
+		memcpy(&w, data + k, MIN(4, size - k));
+		wr(pkt_ul, to + k, w);
+	}
+	wr(pkt_ul, desc + 0, size + UL_PADDING);
+	wr(pkt_ul, desc + 4, size + UL_PADDING);
+	wr(pkt_ul, desc + 8, PKT_CP + PKT_UL + to);
+	wr(pkt_ul, desc + 12, 0);
+	wr(pkt_ul, desc + 16, 1);
+	wr(pkt_ul, desc + 20, (uint32_t)channel << 8);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wr(pkt_ul, info + 12, (fore + 1) % n);
+	n_ul++;
+	return 0;
+}
+
+/* en1's packets */
+static bool
+net_transmit(const void *packet, size_t length)
+{
+	bool ok = false;
+
+	lck_mtx_lock(&modem_lock);
+	if (serving && net_channel != 0 && length < 2048 && packet_give(net_channel, packet, (uint32_t)length) == 0) {
+		wr(ipc, SH_AP2CP_MSG, 0x81);
+		owed = !linked || !doorbell(0);
+		ok = true;
+	} else {
+		n_ul_lost++;
+	}
+	lck_mtx_unlock(&modem_lock);
+	return ok;
+}
+
+/* "CHANNEL ADDRESS DNS1 DNS2 MTU" (addresses as 8 hex digits): that connection is en1; "0": none */
+static int
+modem_net_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	char text[80] = "";
+	unsigned channel = 0, address = 0, dns1 = 0, dns2 = 0, mtu = 0;
+	int error;
+
+	snprintf(text, sizeof(text), "%u", net_channel);
+	error = sysctl_handle_string(oidp, text, sizeof(text), req);
+	if (error || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (sscanf(text, "%u %x %x %x %u", &channel, &address, &dns1, &dns2, &mtu) < 1 ||
+	    (channel != 0 && (channel < CH_PACKETS || channel >= CH_PACKETS + CH_PACKETS_N || address == 0))) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&modem_lock);
+	if (!serving && channel != 0) {
+		error = ENXIO;
+	} else {
+		net_channel = (uint8_t)channel;
+	}
+	lck_mtx_unlock(&modem_lock);
+	if (error == 0) {
+		if (channel != 0) {
+			hakios_cell_attach_to(net_transmit);
+		}
+		hakios_cell_session(channel != 0, address, 0, 0, dns1, dns2, mtu);
+	}
+	return error;
+}
+
 static bool
 link_up(void)
 {
@@ -1316,7 +1471,7 @@ link_up(void)
 static void
 service(void)
 {
-	bool theirs = pin_get(P_IN_WAKEUP), ours = ring_waits(&fmt_ring) || ring_waits(&raw_ring);
+	bool theirs = pin_get(P_IN_WAKEUP), ours = ring_waits(&fmt_ring) || ring_waits(&raw_ring) || packets_wait();
 	unsigned was = in_head;
 
 	if (pin_get(P_IN_ACTIVE)) {
@@ -1347,6 +1502,7 @@ service(void)
 	}
 	ring_take(&fmt_ring);
 	ring_take(&raw_ring);
+	packets_take();
 	if (in_head != was) {
 		wakeup(&in_head);
 		selwakeup(&in_select);
@@ -1357,6 +1513,8 @@ static void
 modem_thread(__unused void *arg, __unused wait_result_t w)
 {
 	for (;;) {
+		uint64_t was = n_dl;
+
 		lck_mtx_lock(&modem_lock);
 		if (serving) {
 			quiet = true;
@@ -1364,7 +1522,7 @@ modem_thread(__unused void *arg, __unused wait_result_t w)
 			quiet = false;
 		}
 		lck_mtx_unlock(&modem_lock);
-		rest(!serving ? 500 : linked ? 4 : 20);
+		rest(!serving ? 500 : linked ? (n_dl != was ? 1 : 4) : 20);
 	}
 }
 
@@ -1461,6 +1619,13 @@ modem_write(__unused dev_t dev, struct uio *uio, __unused int flags)
 	out = rd(ipc, r->ptrs + 4);
 	if (!serving) {
 		error = ENXIO;
+	} else if (channel >= CH_PACKETS && channel < CH_PACKETS + CH_PACKETS_N) {
+		if ((error = packet_give(channel, f + LINK_HDR, size - LINK_HDR)) == 0) {
+			wr(ipc, SH_AP2CP_MSG, 0x81);
+			quiet = true;
+			owed = !linked || !doorbell(0);
+			quiet = false;
+		}
 	} else if (channel == 0 || channel == CH_BOOT || in >= r->tx_size || out >= r->tx_size || (in & 7)) {
 		error = EIO;
 	} else if ((out > in ? out - in : r->tx_size - in + out) - 1 < whole) {
@@ -1526,6 +1691,7 @@ service_start(void)
 		made = true;
 	}
 	in_head = in_tail = 0;
+	memset(dl_done, 0, sizeof(dl_done));
 	memset(frame_count, 0, sizeof(frame_count));
 	memset(channel_count, 0, sizeof(channel_count));
 	linked = link_ok() && pin_get(P_IN_WAKEUP);
@@ -1593,11 +1759,18 @@ modem_sysctl SYSCTL_HANDLER_ARGS
 	    pins[1] ? pin_get(P_IN_WAKEUP) : -1, pins[1] ? pin_get(P_IN_WRST) : -1, ipc ? rd(ipc, SH_CP2AP_MSG) : 0,
 	    ipc ? rd(ipc, SH_CP2AP_STATUS) : 0, ipc ? rd(ipc, 8) : 0, ipc ? rd(ipc, 12) : 0, ipc ? rd(ipc, 16) : 0, ipc ? rd(ipc, 20) : 0,
 	    ipc ? rd(ipc, 24) : 0, ipc ? rd(ipc, 28) : 0, ipc ? rd(ipc, 32) : 0, ipc ? rd(ipc, 36) : 0);
-	error = SYSCTL_OUT(req, now, strlen(now));
+	if ((error = SYSCTL_OUT(req, now, strlen(now))) == 0 && serving) {
+		snprintf(now, sizeof(now), "packets in %llu, out %llu; given/filled %u/%u %u/%u %u/%u %u/%u; ours %u/%u %u/%u, words %x %x\n", n_dl, n_ul,
+		    rd(pkt, 16), rd(pkt, 20), rd(pkt, 36), rd(pkt, 40), rd(pkt, 56), rd(pkt, 60), rd(pkt, 76), rd(pkt, 80),
+		    rd(pkt_ul, 20), rd(pkt_ul, 24), rd(pkt_ul, 40), rd(pkt_ul, 44), rd(pkt_ul, 0), rd(pkt_ul, 4));
+		error = SYSCTL_OUT(req, now, strlen(now));
+	}
 	return error ? error : SYSCTL_OUT(req, found, strlen(found) + 1);
 }
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_step, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, modem_step_sysctl, "I",
     "the modem's start, step by step (0: off)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_net, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, modem_net_sysctl, "A",
+    "the connection that is en1");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, modem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, modem_sysctl, "A", "what the last step found");
