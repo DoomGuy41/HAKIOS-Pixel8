@@ -1,0 +1,663 @@
+/*
+ * The Pixel 8's modem: a Samsung Exynos Modem 5300 ("S5300") behind zuma's PCIe channel 0 (0x12100000, two lanes), its
+ * own chip with its own memory. This file starts it: power, link, and the first part of its program.
+ *
+ * NOTHING is done at boot. Steps are asked for, one by one, by root:  sysctl kern.hakios.modem_step=N  runs 1 to N of
+ * those not done yet (0: the modem off again); kern.hakios.modem says what was found.
+ *
+ *   1  reads   the pins, the PHY's isolation, the block's power, the SysMMU
+ *   2  writes  the pins, the modem off, then on (Google's order and waits)
+ *   3  writes  the PCIe PHY (zuma's settings for channel 0)
+ *   4  writes  the root complex; link training, one lane at Gen1: what the modem's ROM speaks
+ *   5  writes  the modem's configuration space: BAR0 (the doorbell), MSI address, bus master
+ *   6  writes  the program's first part (BOOT, from /private/var/hakios/modem/boot.bin) into the shared memory, its
+ *              address into the mailbox, the doorbell; then the ROM's progress (boot_stage) is followed
+ *
+ * Never touched: the phone's `efs` partition (IMEI, calibration): the kernel writes no partition but its own.
+ *
+ * Shared memory (the device tree's reserved-memory; the UEFI keeps all of it out of the RAM iOS gets): 0xea400000 IPC (8 MB) and
+ * GNSS (4 MB), 0xe8000000 packets (32 MB), 0xf6200000 the mailbox ("MSI", 4 KB). It is mapped uncached: the
+ * modem's accesses are not coherent here (Android's sysreg IOCC setting is not made).
+ *
+ * The facts are from Google's kernel for this phone (google-modules/radio/samsung/s5300: modem_ctrl_s5100.c, s51xx_pcie.c;
+ * soc/gs: pcie-exynos-rc.c, pcie-exynos-zuma-rc-cal.c, pinctrl-gs.c) and the phone's device tree. No code of it is here.
+ */
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <sys/vnode_internal.h>
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+#define ELBI_PA         0x12100000ULL
+#define SOC_PA          0x12114000ULL           /* "soc" + 0x4000 */
+#define UDBG_PA         0x1213c000ULL           /* "udbg" + 0xc000 */
+#define PHY_PA          0x12140000ULL
+#define PCS_PA          0x12120000ULL
+#define DBI_PA          0x12400000ULL
+#define DBI2_PA         0x12500000ULL           /* "dbi" + 0x100000: the BARs' masks */
+#define ATU_PA          0x12700000ULL
+#define SYSMMU_PA       0x12060000ULL
+#define CFG_PA          0x40ffe000ULL
+#define MEM_PA          0x40000000ULL           /* 0x40000000 here is 0x14e00000 on the bus */
+#define MEM_BUS         0x14e00000ULL
+#define DOORBELL_BUS    0x14e60000u             /* pci_db_addr */
+#define PMU_PHY         (0x15460000ULL + 0x3ec4)
+#define PMU_PA          0x15460000ULL
+#define PMU_HSI1_STATUS 0x2b04                  /* (read directly: the SMC refuses this one) */
+#define PIN_HSI1_PA     0x12040000ULL
+#define PIN_ALIVE_PA    0x154d0000ULL
+#define SMC_PMU         0x82000504u
+
+#define IPC_PA          0xea400000ULL
+#define IPC_SIZE        0x800000u
+#define MBOX_PA         0xf6200000ULL
+#define IMAGE_OFF       0x10000u                /* legacy_raw_buffer_offset (0x3000) rounded up to 64 KB */
+#define IMAGE_MAX       0x100000u
+/* the mailbox */
+#define MB_MSI_DATA     0x00
+#define MB_MSI_CHECK    0x04
+#define MB_ERR          0x08
+#define MB_STAGE        0x10
+#define MB_IMG_LO       0x14
+#define MB_IMG_HI       0x18
+#define MB_IMG_SIZE     0x1c
+#define STAGE_DONE      0x3fffu
+#define DB_INT(n)       ((n) | 0x10000u)
+
+struct pin { uint8_t alive, bank, n; };
+static const struct pin
+	P_PERST = { 0, 0x00, 0 }, P_CLKREQ = { 0, 0x00, 1 }, P_WAKEUP = { 0, 0x00, 2 }, P_DUMP = { 0, 0x00, 3 },
+	P_AP_ACTIVE = { 0, 0x20, 0 }, P_CP_WRST = { 0, 0x20, 1 }, P_PWR = { 0, 0x20, 2 }, P_NRESET = { 0, 0x20, 7 },
+	P_IN_WRST = { 1, 0x00, 1 }, P_PM_WRST = { 1, 0x00, 2 },
+	P_IN_PS_HOLD = { 1, 0xa0, 4 }, P_IN_WAKEUP = { 1, 0xa0, 5 }, P_IN_ACTIVE = { 1, 0xc0, 0 };
+
+static volatile uint8_t *elbi, *soc, *udbg, *phy, *pcs, *dbi, *dbi2, *atu, *cfg, *mem, *pins[2], *mbox, *ipc, *sysmmu, *pmu;
+static LCK_GRP_DECLARE(modem_group, "hakios-modem");
+static LCK_MTX_DECLARE(modem_lock, &modem_group);
+static unsigned done;                           /* the last step that worked */
+static char found[1024];
+static size_t found_n;
+
+static void say(const char *format, ...) __printflike(1, 2);
+static void
+say(const char *format, ...)
+{
+	char line[256];
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	printf("zmodem: %s\n", line);
+	found_n += scnprintf(found + found_n, sizeof(found) - found_n, "%s\n", line);
+}
+
+static inline uint32_t
+rd(volatile uint8_t *base, uint32_t off)
+{
+	return *(volatile uint32_t *)(base + off);
+}
+
+static inline void
+wr(volatile uint8_t *base, uint32_t off, uint32_t value)
+{
+	*(volatile uint32_t *)(base + off) = value;
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static inline void
+change(volatile uint8_t *base, uint32_t off, uint32_t clear, uint32_t set)
+{
+	wr(base, off, (rd(base, off) & ~clear) | set);
+}
+
+static uint64_t
+pmu_smc(uint64_t address, uint64_t op, uint64_t mask, uint64_t value)
+{
+	register uint64_t x0 __asm__("x0") = SMC_PMU, x1 __asm__("x1") = address, x2 __asm__("x2") = op, x3 __asm__("x3") = mask;
+	register uint64_t x4 __asm__("x4") = value;
+
+	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4) : :
+	    "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	return x0;
+}
+#define pmu_read(a)             ((uint32_t)pmu_smc((a), 0, 0, 0))
+#define pmu_rmw(a, mask, v)     ((void)pmu_smc((a), 2, (mask), (v)))
+
+static void
+rest(uint32_t ms)
+{
+	assert_wait_timeout((event_t)&done, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
+static void
+pin_out(struct pin p, int level, uint32_t ms)
+{
+	volatile uint8_t *b = pins[p.alive] + p.bank;
+
+	change(b, 0x4, 1u << p.n, level ? 1u << p.n : 0);       /* the level first */
+	change(b, 0x8, 0xfu << (4 * p.n), 0);                   /* no pull */
+	change(b, 0x0, 0xfu << (4 * p.n), 1u << (4 * p.n));
+	if (ms) {
+		rest(ms);
+	}
+}
+
+static void
+pin_in(struct pin p, uint32_t pull)
+{
+	volatile uint8_t *b = pins[p.alive] + p.bank;
+
+	change(b, 0x8, 0xfu << (4 * p.n), pull << (4 * p.n));
+	change(b, 0x0, 0xfu << (4 * p.n), 0);
+}
+
+static int
+pin_get(struct pin p)
+{
+	return (rd(pins[p.alive] + p.bank, 0x4) >> p.n) & 1;
+}
+
+static void
+pins_say(const char *when)
+{
+	say("%s: from the modem: ps_hold %d wakeup %d active %d wrst %d; to it: pwr %d nreset %d cp_wrst %d pm_wrst %d ap_active %d wakeup %d perst %d",
+	    when, pin_get(P_IN_PS_HOLD), pin_get(P_IN_WAKEUP), pin_get(P_IN_ACTIVE), pin_get(P_IN_WRST), pin_get(P_PWR), pin_get(P_NRESET),
+	    pin_get(P_CP_WRST), pin_get(P_PM_WRST), pin_get(P_AP_ACTIVE), pin_get(P_WAKEUP), pin_get(P_PERST));
+}
+
+static bool
+look(void)
+{
+#define MAP(v, pa, size)        if ((v) == NULL) { (v) = (volatile uint8_t *)ml_io_map((pa), (size)); }
+	uint32_t pd;
+
+	MAP(pmu, PMU_PA, 0x4000);
+	pd = rd(pmu, PMU_HSI1_STATUS);
+	MAP(pins[1], PIN_ALIVE_PA, 0x1000);
+	if ((pd & 1) == 0) {
+		say("HSI1 is off (0x%x): nothing done", pd);
+		return false;
+	}
+	MAP(pins[0], PIN_HSI1_PA, 0x1000);
+	MAP(elbi, ELBI_PA, 0x2000);
+	MAP(soc, SOC_PA, 0x1000);
+	MAP(udbg, UDBG_PA, 0x1000);
+	MAP(phy, PHY_PA, 0x3000);
+	MAP(pcs, PCS_PA, 0x1000);
+	MAP(dbi, DBI_PA, 0x1000);
+	MAP(dbi2, DBI2_PA, 0x1000);
+	MAP(atu, ATU_PA, 0x1000);
+	MAP(cfg, CFG_PA, 0x2000);
+	MAP(mem, MEM_PA, 0x100000);
+	MAP(mbox, MBOX_PA, 0x1000);
+	MAP(ipc, IPC_PA, IPC_SIZE);
+	MAP(sysmmu, SYSMMU_PA, 0x1000);
+	pins_say("as found");
+	say("HSI1 0x%x, PHY isolation 0x%x, pin functions gph0 %04x gph1 %08x", pd, pmu_read(PMU_PHY), rd(pins[0], 0) & 0xffff, rd(pins[0], 0x20));
+	return true;
+}
+
+static void
+modem_off(void)
+{
+	pin_out(P_WAKEUP, 1, 10);
+	pin_out(P_WAKEUP, 0, 0);
+	pin_out(P_NRESET, 0, 0);
+	pin_out(P_CP_WRST, 0, 0);
+	pin_out(P_PWR, 0, 30);
+	pin_out(P_PM_WRST, 0, 50);
+}
+
+static bool
+power(void)
+{
+	wr(mbox, MB_STAGE, 0);
+	wr(mbox, MB_ERR, 0);
+	pin_out(P_PERST, 0, 0);
+	pin_in(P_IN_PS_HOLD, 0);
+	pin_in(P_IN_WAKEUP, 1);
+	pin_in(P_IN_ACTIVE, 0);
+	pin_in(P_IN_WRST, 0);
+	pin_out(P_AP_ACTIVE, 1, 0);
+	pin_out(P_DUMP, 0, 0);
+	modem_off();
+	pins_say("off");
+	pin_out(P_PM_WRST, 1, 10);
+	pin_out(P_PWR, 1, 10);
+	pin_out(P_NRESET, 1, 10);
+	pin_out(P_CP_WRST, 1, 0);
+	rest(200);
+	pins_say("on");
+	return true;
+}
+
+static bool
+wait_bit(volatile uint8_t *base, uint32_t off, unsigned bit)
+{
+	for (unsigned i = 0; i < 1000; i++) {
+		if (rd(base, off) & (1u << bit)) {
+			return true;
+		}
+		delay(100);
+	}
+	return false;
+}
+
+static void
+phy_down_up(void)
+{
+	static const struct { uint16_t off; uint8_t down; } r[] = {
+		{ 0x1044, 0x2a }, { 0x1048, 0xaa }, { 0x104c, 0xa8 }, { 0x1050, 0x80 }, { 0x185c, 0x0a },
+		{ 0x2044, 0x2a }, { 0x2048, 0xaa }, { 0x204c, 0xa8 }, { 0x2050, 0x80 }, { 0x285c, 0x0a },
+	};
+
+	change(phy, 0x204, 0x3u << 2, 0);
+	wr(pcs, 0x150, 0x300d9);                /* PLL off, bias on */
+	delay(5);
+	for (unsigned i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
+		wr(phy, r[i].off, r[i].down);
+	}
+	delay(1);
+	wr(phy, 0x208, 0xff);
+	wr(phy, 0x228, 0xff);
+	delay(1);
+	wr(phy, 0x580, 0x0a);
+	wr(phy, 0x928, 0xaa);
+	wr(phy, 0x00c, 0x0a);
+	change(phy, 0x600, 0, 0x2u << 4);       /* the PLL's lock signal forced off */
+	wr(pcs, 0x150, 0x300de);                /* bias off too */
+	delay(100);
+	if ((rd(phy, 0x260) & 4) == 0) {
+		change(udbg, 0x700, 0, 1u << 1);        /* the external PLL off */
+	}
+	delay(10);
+
+	wr(soc, 0x0, 0x15);
+	change(udbg, 0x700, 1u << 1, 0);
+	delay(100);
+	change(phy, 0x600, 0x3u << 4, 0);
+	wr(phy, 0x00c, 0x00);
+	wr(phy, 0x928, 0x55);
+	wr(phy, 0x580, 0x02);
+	wr(phy, 0x208, 0x00);
+	wr(phy, 0x228, 0x00);
+	for (unsigned i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
+		wr(phy, r[i].off, 0);
+	}
+	delay(10);
+}
+
+static const struct { uint16_t off; uint8_t v; } phy_common[] = {
+	{ 0x0000, 0x88 }, { 0x001c, 0x66 }, { 0x01f4, 0x00 }, { 0x0510, 0x81 }, { 0x0514, 0x59 }, { 0x051c, 0x11 }, { 0x062c, 0x0e },
+	{ 0x0644, 0x22 }, { 0x0688, 0x03 }, { 0x06d4, 0x28 }, { 0x0788, 0x64 }, { 0x078c, 0x64 }, { 0x0790, 0x50 }, { 0x0794, 0x50 },
+	{ 0x0944, 0x05 }, { 0x0948, 0x05 }, { 0x094c, 0x05 }, { 0x0950, 0x05 }, { 0x0590, 0x02 }, { 0x07f8, 0xb0 }, { 0x0730, 0x08 },
+	{ 0x0344, 0xc0 }, { 0x0040, 0x04 }, { 0x0204, 0x03 }, { 0x02d4, 0x1f }, { 0x0358, 0x10 }, { 0x0018, 0x01 }, { 0x0514, 0x5b },
+	{ 0x0608, 0x0c }, { 0x060c, 0x0f }, { 0x0610, 0x0f }, { 0x0614, 0x0f }, { 0x0618, 0x0f }, { 0x0510, 0x80 }, { 0x0688, 0x03 },
+	{ 0x0644, 0x23 }, { 0x0624, 0x11 }, { 0x0630, 0x0f }, { 0x06d0, 0x53 },
+};
+static const struct { uint16_t off; uint8_t v; } phy_lane[] = {         /* and 0x1000 on: the second lane */
+	{ 0x1140, 0x04 }, { 0x1144, 0x04 }, { 0x1148, 0x04 }, { 0x114c, 0x02 }, { 0x1150, 0x00 }, { 0x1154, 0x00 }, { 0x1158, 0x00 },
+	{ 0x115c, 0x00 }, { 0x12cc, 0x1c }, { 0x12dc, 0x6c }, { 0x130c, 0x29 }, { 0x13b4, 0x2f }, { 0x1a64, 0x05 }, { 0x1a68, 0x05 },
+	{ 0x1a84, 0x05 }, { 0x1a88, 0x05 }, { 0x1a98, 0x00 }, { 0x1a9c, 0x00 }, { 0x1aa8, 0x07 }, { 0x1ab8, 0x00 }, { 0x1abc, 0x00 },
+	{ 0x1af8, 0x90 }, { 0x1b34, 0x03 }, { 0x1bb0, 0x03 }, { 0x1bb4, 0x03 }, { 0x1bc0, 0x06 }, { 0x1bc4, 0x06 }, { 0x1be8, 0x01 },
+	{ 0x1bf8, 0x04 }, { 0x1c98, 0x00 }, { 0x1ca4, 0x81 },
+};
+
+static bool
+phy_config(bool tell)
+{
+	bool ext, pll, cdr, oc;
+
+	wr(phy, 0x32c, 0x3);
+	change(udbg, 0x710, 1u << 1, 0);
+	change(udbg, 0x700, 1u << 1, 0);
+	ext = wait_bit(udbg, 0x704, 3);
+	change(soc, 0x4, 1u << 2, 0x3u << 4);   /* the PHY's clock: the external PLL */
+	wr(elbi, 0x080, 0x4);                   /* root port */
+	wr(elbi, 0x3a4, 0xf);
+	wr(elbi, 0x3a4, 0xd);
+	delay(10);
+	wr(elbi, 0x3a4, 0xf);
+	delay(10);
+	wr(elbi, 0x1404, 1); wr(elbi, 0x1408, 1); wr(elbi, 0x1400, 1);
+	wr(elbi, 0x1404, 0); wr(elbi, 0x1408, 0); wr(elbi, 0x1400, 0);
+	wr(elbi, 0x3d8, 1);
+	for (unsigned i = 0; i < sizeof(phy_common) / sizeof(phy_common[0]); i++) {
+		wr(phy, phy_common[i].off, phy_common[i].v);
+	}
+	for (unsigned lane = 0; lane < 2; lane++) {
+		for (unsigned i = 0; i < sizeof(phy_lane) / sizeof(phy_lane[0]); i++) {
+			wr(phy, phy_lane[i].off + 0x1000 * lane, phy_lane[i].v);
+		}
+	}
+	wr(pcs, 0x190, 0x100b0604);
+	wr(pcs, 0x154, 0x000700d5);
+	wr(pcs, 0x100, 0x16400000);
+	wr(pcs, 0x104, 0x08600000);
+	wr(pcs, 0x114, 0x18500000);
+	wr(pcs, 0x124, 0x60700000);
+	wr(pcs, 0x174, 0x7);
+	wr(pcs, 0x178, 0x100);
+	wr(pcs, 0x17c, 0x10);
+	wr(elbi, 0x1404, 1);
+	delay(10);
+	wr(elbi, 0x1408, 1);
+	wr(elbi, 0x1400, 1);
+	pll = wait_bit(phy, 0x0a80, 0);
+	cdr = wait_bit(phy, 0x15c0, 4);
+	oc = wait_bit(phy, 0x140c, 7);
+	change(udbg, 0x710, 0, 0x3u << 8);
+	wr(phy, 0x32c, 0);
+	wr(elbi, 0x1078, 1);
+	if (tell || !pll) {
+		say("PHY: external PLL %s, PLL %s, CDR %s, calibration %s", ext ? "locked" : "NOT locked", pll ? "locked" : "NOT locked",
+		    cdr ? "locked" : "not locked", oc ? "done" : "not done");
+	}
+	return pll;
+}
+
+static bool
+phy_start(void)
+{
+	pin_out(P_PERST, 0, 0);
+	change(pins[0] + P_CLKREQ.bank, 0x8, 0xfu << 4, 0x3u << 4);     /* CLKREQ#: its function, pulled up */
+	change(pins[0] + P_CLKREQ.bank, 0x0, 0xfu << 4, 0x2u << 4);
+	pmu_rmw(PMU_PHY, 1, 1);
+	phy_down_up();
+	return phy_config(true);
+}
+
+static void
+root_complex(uint32_t speed, uint32_t lanes)
+{
+	uint32_t v;
+
+	wr(dbi, 0x8bc, 1);                      /* read-only registers writable */
+	v = rd(dbi, 0x710);
+	v = (v & ~((1u << 7) | (0x3fu << 16))) | (1u << 5) | ((lanes == 2 ? 0x3u : 0x1u) << 16);
+	wr(dbi, 0x710, v);
+	change(dbi, 0x80c, 0x1fu << 8, lanes << 8);
+	change(dbi, 0x3c, 0xff00u, 0x100u);
+	change(dbi, 0x18, 0xffffffu, 0xff0100u);
+	change(dbi, 0x04, 0xffffu, 0x107u);
+	change(dbi, 0x08, 0xffff0000u, 0x0604u << 16);
+	change(dbi, 0x80c, 0, 1u << 17);
+	wr(dbi2, 0x10, 0);                      /* the root port's own BARs off (a Samsung modem) */
+	wr(dbi2, 0x30, 0);
+	wr(dbi, 0x00, 0xecec144du);             /* Samsung, channel 0 */
+	change(dbi, 0x7c, (0x7u << 15) | 0xfu, (0x7u << 15) | 3);
+	wr(dbi, 0xb40, 0x1a);
+	wr(dbi, 0xb44, 0xea);
+	wr(dbi, 0x44, 0);
+	change(dbi, 0xa0, 0xfu, speed);
+	change(dbi, 0x98, 0xfu, 5);
+}
+
+static bool
+link_train(uint32_t speed, uint32_t lanes)
+{
+	for (unsigned attempt = 1; attempt <= 10; attempt++) {
+		uint32_t state = 0, v, count;
+
+		if (attempt > 1 && !phy_config(false)) {
+			return false;
+		}
+		pmu_rmw(PMU_PHY, 0x400, 0x400);
+		change(udbg, 0x800, 0x3u << 5, 0);
+		wr(phy, 0x32c, 0);
+		wr(dbi, 0x890, 0x12000);
+		pin_out(P_PERST, 1, 19);                /* perst-delay-us 18000 */
+		change(elbi, 0x3bc, 0, 0x11);
+		wr(elbi, 0x3a0, 2);
+		wr(elbi, 0x074, 1);
+		change(elbi, 0x3a8, 0xfffu, 0);
+		wr(elbi, 0x474, 1);
+		wr(elbi, 0x1078, 1);
+		root_complex(speed, lanes);
+		change(elbi, 0xc00, 1u << 2, 0);
+		wr(elbi, 0xc04, 0xffffffffu);
+		wr(elbi, 0xc08, 0xffffffffu);
+		change(elbi, 0xc00, 0, 0x3);
+		wr(elbi, 0x054, 1);
+		for (count = 0; count < 4800; count++) {
+			state = rd(elbi, 0x2c8) & 0x3f;
+			if (state == 0x11) {
+				break;
+			}
+			delay(10);
+		}
+		if (state == 0x11) {
+			rest(3);
+			v = rd(dbi, 0x80);
+			for (unsigned i = 0; i < 3; i++) {
+				wr(elbi, 4 * i, rd(elbi, 4 * i));
+			}
+			say("link up at try %u: Gen%u x%u", attempt, (v >> 16) & 0xf, (v >> 20) & 0x3f);
+			wr(pcs, 0x150, 0x300d5);        /* PLL and bias stay on */
+			return true;
+		}
+		if (attempt == 1 || attempt == 10) {
+			say("try %u: no link (LTSSM 0x%02x), states %08x %08x %08x", attempt, state, rd(elbi, 0xc0c), rd(elbi, 0xc10), rd(elbi, 0xc14));
+		}
+		pin_out(P_PERST, 0, 0);
+		wr(elbi, 0x054, 0);
+	}
+	pins_say("no link");
+	return false;
+}
+
+/* An access to a link that is down is a bus error, which ends the kernel: asked for first, always */
+static bool
+link_ok(void)
+{
+	uint32_t state = rd(elbi, 0x2c8) & 0x3f;
+
+	return state >= 0x0d && state <= 0x15;
+}
+
+static void
+atu_region(unsigned n, uint32_t type, uint64_t base, uint64_t limit, uint64_t target)
+{
+	volatile uint8_t *r = atu + 0x200 * n;
+
+	wr(r, 0x00, type);
+	wr(r, 0x08, (uint32_t)base);
+	wr(r, 0x0c, (uint32_t)(base >> 32));
+	wr(r, 0x10, (uint32_t)limit);
+	wr(r, 0x14, (uint32_t)target);
+	wr(r, 0x18, (uint32_t)(target >> 32));
+	wr(r, 0x04, 1u << 31);
+}
+
+static bool
+endpoint(void)
+{
+	uint32_t id, v, off = 0;
+
+	if (!link_ok()) {
+		say("the link is down (LTSSM 0x%02x)", rd(elbi, 0x2c8) & 0x3f);
+		return false;
+	}
+	atu_region(0, 4, CFG_PA, CFG_PA + 0x1fff, 1u << 24);
+	atu_region(1, 0, MEM_PA, MEM_PA + 0x1fffff, MEM_BUS);
+	wr(dbi, 0x20, (uint32_t)(MEM_BUS >> 16) | ((uint32_t)(MEM_BUS >> 16) + 0xf0) << 16);
+	wr(elbi, 0x074, 0);
+	id = rd(cfg, 0x00);
+	say("behind the link: %04x:%04x, class/revision 0x%08x", id & 0xffff, id >> 16, rd(cfg, 0x08));
+	if ((id & 0xffff) != 0x144d) {
+		return false;
+	}
+	wr(cfg, 0x10, DOORBELL_BUS);
+	v = rd(cfg, 0x10);
+	wr(cfg, 0x14, 0);
+	/* its MSI capability: where it writes to tell us something (the mailbox's first word, in memory) */
+	for (uint32_t c = rd(cfg, 0x34) & 0xfc, i = 0; c != 0 && i < 16; c = (rd(cfg, c) >> 8) & 0xfc, i++) {
+		if ((rd(cfg, c) & 0xff) == 0x05) {
+			off = c;
+			break;
+		}
+	}
+	if (off != 0) {
+		uint32_t control = rd(cfg, off);
+		bool wide = control & (1u << 23);
+
+		wr(cfg, off + 4, (uint32_t)MBOX_PA);
+		if (wide) {
+			wr(cfg, off + 8, 0);
+		}
+		wr(cfg, off + (wide ? 12 : 8), 0);
+		wr(cfg, off, (control & ~(0x7u << 20)) | (((control >> 17) & 7) << 20) | (1u << 16));
+	}
+	change(cfg, 0x04, 0xffffu, 0x6u);       /* memory, bus master */
+	say("BAR0 0x%08x, MSI at 0x%x: 0x%08x, command 0x%04x", v, off, off ? rd(cfg, off) : 0, rd(cfg, 0x04) & 0xffff);
+	return true;
+}
+
+static bool
+doorbell(uint32_t n)
+{
+	uint32_t back;
+
+	if (!link_ok()) {
+		say("doorbell: the link is down (LTSSM 0x%02x)", rd(elbi, 0x2c8) & 0x3f);
+		return false;
+	}
+	wr(mem, DOORBELL_BUS - (uint32_t)MEM_BUS, DB_INT(n));
+	back = rd(mem, DOORBELL_BUS - (uint32_t)MEM_BUS);
+	if (back == 0xffffffffu) {
+		say("doorbell: no answer");
+		return false;
+	}
+	return true;
+}
+
+static uint32_t
+image_load(void)
+{
+	vfs_context_t ctx = vfs_context_current();
+	vnode_t vn = NULLVP;
+	struct vnode_attr va;
+	uint32_t size = 0;
+	uint8_t *data;
+	int left = 0;
+
+	if (vnode_lookup("/private/var/hakios/modem/boot.bin", 0, &vn, ctx) != 0) {
+		say("no /private/var/hakios/modem/boot.bin");
+		return 0;
+	}
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_data_size);
+	if (vnode_getattr(vn, &va, ctx) == 0 && va.va_data_size >= 0x1000 && va.va_data_size <= IMAGE_MAX &&
+	    (data = kalloc_data(va.va_data_size, Z_WAITOK | Z_ZERO)) != NULL) {
+		if (vn_rdwr(UIO_READ, vn, (caddr_t)data, (int)va.va_data_size, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &left,
+		    vfs_context_proc(ctx)) == 0 && left == 0) {
+			size = (uint32_t)va.va_data_size;
+			for (uint32_t i = 0; i < size; i += 4) {
+				uint32_t w = 0;
+
+				memcpy(&w, data + i, MIN(4, size - i));
+				wr(ipc, IMAGE_OFF + i, w);
+			}
+		}
+		kfree_data(data, va.va_data_size);
+	}
+	vnode_put(vn);
+	return size;
+}
+
+static bool
+first_part(void)
+{
+	uint32_t size, stage = 0, was = ~0u;
+	uint64_t at = IPC_PA + IMAGE_OFF;
+
+	say("before: stage 0x%x, error 0x%x, msi 0x%x", rd(mbox, MB_STAGE), rd(mbox, MB_ERR), rd(mbox, MB_MSI_DATA));
+	if ((size = image_load()) == 0) {
+		return false;
+	}
+	wr(mbox, MB_IMG_LO, (uint32_t)at);
+	wr(mbox, MB_IMG_HI, (uint32_t)(at >> 32));
+	wr(mbox, MB_IMG_SIZE, size);
+	if (!doorbell(0)) {
+		return false;
+	}
+	for (unsigned i = 0; i < 200; i++) {
+		stage = rd(mbox, MB_STAGE);
+		if (stage != was) {
+			say("%u ms: stage 0x%04x", i * 20, stage);
+			was = stage;
+		}
+		if (stage == STAGE_DONE) {
+			break;
+		}
+		rest(20);
+	}
+	say("%u bytes given: %s; error 0x%x, msi 0x%x", size, stage == STAGE_DONE ? "TAKEN AND STARTED" : "not finished", rd(mbox, MB_ERR),
+	    rd(mbox, MB_MSI_DATA));
+	pins_say("after");
+	return stage == STAGE_DONE;
+}
+
+static int
+modem_step_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	int want = (int)done, error = sysctl_handle_int(oidp, &want, 0, req);
+
+	if (error || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (want < 0 || want > 6) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&modem_lock);
+	found_n = 0;
+	found[0] = 0;
+	if (want == 0) {
+		if (pins[0] != NULL) {
+			wr(elbi, 0x054, 0);
+			pin_out(P_PERST, 0, 0);
+			modem_off();
+			pins_say("off");
+		}
+		done = 0;
+	}
+	while (done < (unsigned)want) {
+		static bool (*const steps[])(void) = { look, power, phy_start, NULL, endpoint, first_part };
+		bool ok = done == 3 ? link_train(1, 1) : steps[done]();
+
+		if (!ok) {
+			say("step %u did not work", done + 1);
+			error = EIO;
+			break;
+		}
+		done++;
+	}
+	lck_mtx_unlock(&modem_lock);
+	return error;
+}
+
+static int
+modem_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2, oidp)
+	return SYSCTL_OUT(req, found, strlen(found) + 1);
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_step, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, modem_step_sysctl, "I",
+    "the modem's start, step by step (0: off)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, modem_sysctl, "A", "what the last step found");
