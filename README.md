@@ -67,10 +67,10 @@ Checked on one phone, a Pixel 8 with 128 GB.
 | Deep sleep of the whole chip | Written; off, it disturbs Wi-Fi |
 | Updating a package with Sileo's own button | Not tried (`apt` works) |
 
-**Speed.** The interface runs at 120 Hz. Of the refreshes with something moving, this share had a new picture (warm phone, three rounds each): opening
-Control Center 96 %, closing it 95 %, opening Spotlight 92 %, closing it 80 %, opening the notifications 71 %, closing them 97 %. Closing Spotlight and opening the
-notifications still stutter. The first minute or two after a boot are busy. After some of the times the screen
-comes on, Safari scrolls with a new picture in only 79 % of the refreshes instead of 98 %, until the screen next goes off: known cause, being worked on.
+**Speed.** The interface runs at 120 Hz. Of the refreshes with something moving, this share had a new picture (three rounds each, on the published build): opening
+Control Center 94 %, closing it 94 %, opening Spotlight 91 %, closing it 70 %, opening the notifications 79 %, closing them 98 %, opening an app 65 %, closing it 85 %.
+Safari scrolls at 99-100 %, also after the screen was off; it used to stick at 79 % after some wake-ups. The Lock Screen's wallpaper gallery runs at about 84 frames a second, its picker at 73-105.
+Closing Spotlight, opening the notifications and opening apps still stutter. The first minute or two after a boot are busy.
 
 Speedometer 3.1 in Safari gives about 12, with a fix taken over from a newer WebKit than iOS 26.6.2 has. A real iPhone 15 Pro gave 45, very probably with iOS 27.
 
