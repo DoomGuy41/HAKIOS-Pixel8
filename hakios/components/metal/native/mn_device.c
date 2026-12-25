@@ -324,7 +324,9 @@ mn_vertex_format(unsigned v)
  * ---------- BO allocator + bucket cache (10 s TTL) ----------
  * The window server's cache holds the full-screen targets (12-23 MB each) of an animation: Control Center and the
  * notifications took some 600 new buffers a second from the kernel, each cleared and mapped, 0.2 s of every second
- * (2026-12-23). Over the cap the buffers unused for longest go.
+ * (2026-12-23). Over the cap the buffers unused for longest go. With 256 MB it was still too small: the notifications have
+ * up to 700 MB in use and in the cache together, so every opening took 20-40 of 4-24 MB from the kernel again, 1-4 ms each
+ * and several in one frame (2026-12-25). bo_cache_keep stays past the ten seconds, for the first gesture after a pause.
  */
 #define MN_BO_CACHE_MAX_BO (32u * 1024 * 1024)
 #define MN_BO_CACHE_TTL (10ull * 1000000000ull)
@@ -421,7 +423,7 @@ mn_bo_cache_trim_locked(struct mn_device *dev, uint64_t now)
 		struct mn_bo **pp = &dev->bo_buckets[i];
 		while (*pp && (int64_t)(now - (*pp)->free_ns) <= (int64_t)MN_BO_CACHE_TTL)
 			pp = &(*pp)->pool_next;
-		while (*pp) {                   /* (the newest are in front: from here on all are too old) */
+		while (*pp && dev->bo_cache_bytes > dev->bo_cache_keep) {       /* (the newest are in front: from here on all are too old) */
 			struct mn_bo *b = *pp;
 			*pp = b->pool_next;
 			dev->bo_cache_bytes -= b->size;
@@ -615,7 +617,7 @@ mn_bo_cache_tick(void *ctx)
 	struct mn_device *dev = ctx;
 	pthread_mutex_lock(&dev->bo_cache_lock);
 	struct mn_bo *old = mn_bo_cache_trim_locked(dev, mn_now_ns());
-	dev->bo_cache_timed = dev->bo_cache_bytes > 0;
+	dev->bo_cache_timed = dev->bo_cache_bytes > dev->bo_cache_keep;
 	const bool more = dev->bo_cache_timed;
 	pthread_mutex_unlock(&dev->bo_cache_lock);
 	mn_bo_destroy_list(old);
@@ -645,7 +647,7 @@ mn_bo_unref(struct mn_bo *bo)
 		dev->bo_cache_bytes += bo->size;
 		if (dev->bo_cache_bytes > dev->bo_cache_cap)
 			old = mn_bo_cache_trim_locked(dev, now);
-		const bool time_it = !dev->bo_cache_timed && dev->bo_cache_bytes > 0;
+		const bool time_it = !dev->bo_cache_timed && dev->bo_cache_bytes > dev->bo_cache_keep;
 		dev->bo_cache_timed |= time_it;
 		pthread_mutex_unlock(&dev->bo_cache_lock);
 		mn_bo_destroy_list(old);
@@ -738,7 +740,8 @@ mn_init_proc_and_cache(struct mn_device *dev)
 	const char *pn = getprogname();
 	snprintf(dev->proc_name, sizeof(dev->proc_name), "%s", pn ? pn : "proc");
 	dev->window_server = strcmp(dev->proc_name, "backboardd") == 0;
-	dev->bo_cache_cap = (dev->window_server ? 256ull : 96ull) * 1024 * 1024;
+	dev->bo_cache_cap = (dev->window_server ? 640ull : 96ull) * 1024 * 1024;
+	dev->bo_cache_keep = (dev->window_server ? 224ull : 0ull) * 1024 * 1024;
 
 	const char *cdir = getenv("MESA_SHADER_CACHE_DIR");
 	if (cdir && cdir[0]) {

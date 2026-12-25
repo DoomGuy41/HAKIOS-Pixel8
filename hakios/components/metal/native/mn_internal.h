@@ -284,6 +284,7 @@ struct mn_device {
 	struct mn_bo *bo_buckets[MN_BO_BUCKETS];
 	size_t bo_cache_bytes;
 	size_t bo_cache_cap;
+	size_t bo_cache_keep;     /* never given back for age alone */
 	bool window_server;          /* backboardd */
 	bool bo_cache_timed;         /* a look at the cache's old buffers is due (mn_bo_cache_tick) */
 	_Atomic uint64_t allocated_bytes;
