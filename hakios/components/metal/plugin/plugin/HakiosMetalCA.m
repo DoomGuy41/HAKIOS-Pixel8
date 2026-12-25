@@ -2840,7 +2840,10 @@ hm_ensure_spi(Class cls)
 HM_REFUSES_OUT_LOUD
 
 /* An argument encoder for buffer INDEX of FUNCTION, from what the function's AIR says the set holds; nil, said, when it has
- * no set there or the front end refused it. */
+ * no set there or the front end refused it. The function's reflection comes first: it lists every member, the numbers
+ * (-constantDataAtIndex:) and the sets of arguments the function never reads. VFX's global_constants_encoder and
+ * pass_constants_encoder are empty functions there for their argument's layout alone; without their encoders Weather's
+ * scene had no global constants, and no clouds. */
 static id
 hm_function_argument_encoder(id function, NSUInteger index)
 {
@@ -2849,6 +2852,14 @@ hm_function_argument_encoder(id function, NSUInteger index)
 	unsigned *ids, *offsets;
 	int n;
 
+	for (id b in hm_refl_function(function)) {
+		if ([b isKindOfClass:[HakiosReflBufferBinding class]] && ((HakiosReflBufferBinding *)b)->_isSet &&
+		    [(HakiosReflBufferBinding *)b index] == index) {
+			id made = [(HakiosReflBufferBinding *)b hakiosEncoderWithDevice:[(id<MTLFunction>)function device]];
+
+			if (made != nil) return made;
+		}
+	}
 	n = air != nil ? hakios_metal_argument_buffer_layout([air bytes], [air length], (unsigned)index, NULL, NULL, 0) : -1;
 	if (n <= 0) {
 		hm_print("refused: an argument encoder for buffer %lu of %s: %s; it returns nil\n", (unsigned long)index,

@@ -1000,9 +1000,13 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		/* (the always-on display's frames, drawn ahead by the dozen, would take every piece) */
 		OSString * name = OSDynamicCast(OSString, props->getObject("IOSurfaceName"));
 		const bool flipbook = name != NULL && name->isEqualTo("CA Server Flipbook Frame");
+		/* (the framebuffer's own default surface, MiniIOSurfaceCreateSimple: CoreAnimation takes it for its first frame buffer
+		 * and, now that it keeps its buffers -- CA_DISABLE_FRAMEBUFFER_COMPRESSION, inject.c -- shows every second frame from
+		 * it for good; without a piece each of those was copied by the processor, some 50 ms) */
+		const bool first = name != NULL && name->isEqualTo("CA Framebuffer (Default)");
 
 		proc_selfname(who, sizeof(who));
-		if (!flipbook && strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem")) {
+		if (!flipbook && (first || (strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem")))) {
 			IOLockLock(gScanoutLock);
 			for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 				/* (a piece whose last holder has let go since its surface did) */
@@ -1051,8 +1055,8 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
 			    (unsigned long long) s->scanoutPhys);
 		} else if (strcmp(who, "backboardd") == 0 && scanLogCount < 4) {
-			printf("MiniIOSurface: backboardd %ux%u non-PurpleGfxMem surface (region=%s)\n", width, height,
-			    region != NULL ? region->getCStringNoCopy() : "null");
+			printf("MiniIOSurface: backboardd %ux%u non-PurpleGfxMem surface (region=%s, name=%s)\n", width, height,
+			    region != NULL ? region->getCStringNoCopy() : "null", name != NULL ? name->getCStringNoCopy() : "null");
 		}
 	}
 	if (s->memory == NULL && s->scanoutMem == NULL) {
@@ -1558,6 +1562,10 @@ MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
 	n = OSNumber::withNumber(width, 32); props->setObject("IOSurfaceWidth", n); n->release();
 	n = OSNumber::withNumber(height, 32); props->setObject("IOSurfaceHeight", n); n->release();
 	n = OSNumber::withNumber(pixelFormat, 32); props->setObject("IOSurfacePixelFormat", n); n->release();
+	if (OSString * name = OSString::withCString("CA Framebuffer (Default)")) {      /* (a piece the panel can fetch: surfaceCreate) */
+		props->setObject("IOSurfaceName", name);
+		name->release();
+	}
 	s = surfaceCreate(props, &error);
 	props->release();
 	if (s != NULL) {
