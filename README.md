@@ -40,7 +40,7 @@ Checked on one phone, a Pixel 8 with 128 GB.
 | Battery | Works: charging, USB Power Delivery, battery page in Settings | `zuma_battery.c` |
 | Motion, compass, light, lift to wake | Works, with the phone's own calibration, [read from its `persist` partition](docs/BUILDING.md#sensors) | `zuma_usf.c`, `persist_core.h` |
 | USB | Works: pairing, photos to a PC, SSH over the cable | `zuma_usbmux*.c`, `zuma_ptp.c` |
-| Safari, YouTube, screen recording | Works, except for downloads (below) | |
+| Safari with its downloads, Files, YouTube, screen recording | Works | `apfs_rw.c` (what Files asks of the file system) |
 | Sileo and tweaks | Works: the phone installs Sileo by itself at its first network connection (rootless Procursus, ElleKit; [how to refuse it](docs/BUILDING.md#5-after-the-first-start)); settings pages, safe mode. Many tweaks refuse iOS 26 themselves | `components/tweaks` |
 
 ## Written, not proven
@@ -59,7 +59,6 @@ Checked on one phone, a Pixel 8 with 128 GB.
 | Calls, SMS, mobile data | Nothing yet: the modem is not driven |
 | Apple ID, App Store | The store has opened and shown its pages; Apple has since refused them (HTTP 429). **Signing in fails**, so nothing can be installed from it, and apps protected by FairPlay would not start. iMessage and FaceTime need the sign-in too |
 | Face ID, fingerprint, Secure Enclave, Apple Pay | None: that hardware is Apple's. The fingerprint reader is not driven |
-| Downloads in Safari, "On My iPhone" in Files | A download reaches 100 % and is not saved, and that place is missing in Files; cause not known yet |
 | Always-on display | Written, switched off: buggy |
 | HEIC | Photos are written in software |
 | Camera | No 60 fps, no night mode, no laser focus; focus takes about 5 s in dim light; the front camera has frozen a few times, cause unknown |
@@ -73,8 +72,7 @@ Control Center 96 %, closing it 95 %, opening Spotlight 92 %, closing it 80 %, o
 notifications still stutter. The first minute or two after a boot are busy. After some of the times the screen
 comes on, Safari scrolls with a new picture in only 79 % of the refreshes instead of 98 %, until the screen next goes off: known cause, being worked on.
 
-Speedometer 3.1 in Safari gives 10 to 11.5. A real iPhone 15 Pro gave 45, very probably with iOS 27, whose Safari has a fix that iOS 26.6.2 lacks.
-That fix, and a processor setting, bring the phone to about 12 in our tests; they are not in the published build yet.
+Speedometer 3.1 in Safari gives about 12, with a fix taken over from a newer WebKit than iOS 26.6.2 has. A real iPhone 15 Pro gave 45, very probably with iOS 27.
 
 ## How it fits together
 
