@@ -15,6 +15,7 @@
  *   7  writes  the link down, and up again as the modem's own program wants it: two lanes, Gen3
  *   8  writes  the rest of the program over the shared memory's queue (MAIN, VSS, APM, the NV copies, REPLAY); then
  *              what the modem says first is followed
+ *   9  writes  the packets' tables, and the answers of the modem's greeting (INIT_START, PHONE_START): it is "online"
  *
  * Files, all in /private/var/hakios/modem: boot.bin, modem.bin (Google's), nv_normal.bin, nv_protected.bin, replay.bin
  * (copies of this phone's own), handover.bin (which board this is).
@@ -68,6 +69,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define IPC_PA          0xea400000ULL
 #define IPC_SIZE        0x800000u
 #define MBOX_PA         0xf6200000ULL
+#define PKT_PA          0xe8000000ULL           /* the modem has it at 0x20000000 */
+#define PKT_TABLES      0x100000u               /* mapped: what is before the buffers */
+#define PKT_UL          0x1c00000u
+#define PKT_CP          0x20000000u
 #define IMAGE_OFF       0x10000u                /* legacy_raw_buffer_offset (0x3000) rounded up to 64 KB */
 #define IMAGE_MAX       0x100000u
 /* the mailbox */
@@ -111,7 +116,7 @@ static const struct pin
 	P_IN_WRST = { 1, 0x00, 1 }, P_PM_WRST = { 1, 0x00, 2 },
 	P_IN_PS_HOLD = { 1, 0xa0, 4 }, P_IN_WAKEUP = { 1, 0xa0, 5 }, P_IN_ACTIVE = { 1, 0xc0, 0 };
 
-static volatile uint8_t *elbi, *soc, *udbg, *phy, *pcs, *dbi, *dbi2, *atu, *cfg, *mem, *pins[2], *mbox, *ipc, *sysmmu, *pmu;
+static volatile uint8_t *elbi, *soc, *udbg, *phy, *pcs, *dbi, *dbi2, *atu, *cfg, *mem, *pins[2], *mbox, *ipc, *sysmmu, *pmu, *pkt, *pkt_ul;
 static LCK_GRP_DECLARE(modem_group, "hakios-modem");
 static LCK_MTX_DECLARE(modem_lock, &modem_group);
 static unsigned done;                           /* the last step that worked */
@@ -234,6 +239,8 @@ look(void)
 	MAP(mbox, MBOX_PA, 0x1000);
 	MAP(ipc, IPC_PA, IPC_SIZE);
 	MAP(sysmmu, SYSMMU_PA, 0x1000);
+	MAP(pkt, PKT_PA, PKT_TABLES);
+	MAP(pkt_ul, PKT_PA + PKT_UL, 0x90000);
 	pins_say("as found");
 	say("HSI1 0x%x, PHY isolation 0x%x, pin functions gph0 %04x gph1 %08x", pd, pmu_read(PMU_PHY), rd(pins[0], 0) & 0xffff, rd(pins[0], 0x20));
 	return true;
@@ -966,6 +973,143 @@ out:
 	return ok;
 }
 
+/* Where the modem puts packets (4 queues of 3456 buffers of 2 KB) and takes ours from (2 queues) */
+#define DL_QUEUES       4u
+#define DL_EACH         0x6c0000u
+#define DL_BUF          2048u
+#define DL_N            (DL_EACH / DL_BUF)
+#define UL_EACH         0x1b8000u
+
+static void
+packets_init(void)
+{
+	static const uint32_t ul_buf[2] = { 1024, 2048 };       /* the first is for short, urgent ones */
+	uint32_t desc = 0x1000;
+
+	for (uint32_t i = 0; i < PKT_TABLES; i += 8) {
+		*(volatile uint64_t *)(pkt + i) = 0;
+	}
+	for (uint32_t i = 0; i < 0x90000; i += 8) {
+		*(volatile uint64_t *)(pkt_ul + i) = 0;
+	}
+	wr(pkt, 0, DL_QUEUES | 1u << 4 | 1u << 6 | 0x630u << 8);
+	for (uint32_t q = 0; q < DL_QUEUES; q++) {
+		uint32_t info = 4 + 20 * q, buf = PKT_CP + 0x100000 + q * DL_EACH;
+
+		wr(pkt, info + 0, PKT_CP + desc);
+		wr(pkt, info + 4, DL_N);
+		wr(pkt, info + 8, buf);
+		for (uint32_t i = 0; i < DL_N; i++) {
+			uint64_t control = (i == 0 ? 0x80 : 0) | (i == DL_N - 1 ? 0x08 : 0);
+
+			*(volatile uint64_t *)(pkt + desc + 16 * i) = (uint64_t)(buf + i * DL_BUF) | control << 40;
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		wr(pkt, info + 12, DL_N - 1);           /* all but one given */
+		wr(pkt, info + 16, 0);
+		desc += 16 * DL_N;
+	}
+	wr(pkt_ul, 0, 2);
+	desc = 0x1000;
+	for (uint32_t q = 0; q < 2; q++) {
+		uint32_t info = 8 + 20 * q, n = UL_EACH / ul_buf[q];
+
+		wr(pkt_ul, info + 0, PKT_CP + PKT_UL + desc);
+		wr(pkt_ul, info + 4, n);
+		wr(pkt_ul, info + 8, PKT_CP + PKT_UL + 0x90000 + q * UL_EACH);
+		desc += 32 * n;
+	}
+}
+
+static bool
+command(uint32_t c)
+{
+	wr(ipc, SH_AP2CP_MSG, 0xc0 | c);
+	return doorbell(0);
+}
+
+/* Frames the modem has put into one of its two queues: said, then given back */
+static unsigned
+frames_seen(const char *what, uint32_t ptrs, uint32_t buf, uint32_t size, unsigned *n)
+{
+	uint32_t in = rd(ipc, ptrs + 8), out = rd(ipc, ptrs + 12);
+	unsigned got = 0;
+
+	while (in < size && out < size && in != out) {
+		uint32_t w[8], len;
+
+		for (unsigned i = 0; i < 8; i++) {
+			w[i] = rd(ipc, buf + (out + 4 * i) % size);
+		}
+		len = w[1] >> 16;
+		if ((w[0] & 0xffff) != 0xabcd || len < LINK_HDR) {
+			say("%s: not a frame: %08x %08x", what, w[0], w[1]);
+			wr(ipc, ptrs + 12, in);
+			break;
+		}
+		if ((*n)++ < 24) {
+			say("%s: channel %u, %u bytes: %08x %08x %08x %08x", what, w[2] & 0xff, len - LINK_HDR, w[3], w[4], w[5], w[6]);
+		}
+		out = (out + ((len + 7) & ~7u)) % size;
+		wr(ipc, ptrs + 12, out);
+		got++;
+	}
+	return got;
+}
+
+static bool
+online(void)
+{
+	uint32_t word = 0, was = 0;
+	unsigned state = 0, n = 0, pin = 2;
+
+	if ((rd(ipc, SH_CP2AP_MSG) & 0xff) != 0xc1) {
+		say("the modem says 0x%x, not INIT_START", rd(ipc, SH_CP2AP_MSG));
+		return false;
+	}
+	packets_init();
+	wr(ipc, 0xa0, 0x3);                     /* what we can: packets from us by the tables, more channels */
+	wr(ipc, 0xa8, 0);
+	if (!command(0xd)) {
+		return false;
+	}
+	say("INIT_START answered");
+	for (unsigned i = 0; i < 1500; i++) {
+		word = rd(ipc, SH_CP2AP_MSG);
+		if (word != was || (unsigned)pin_get(P_IN_WAKEUP) != pin) {
+			pin = (unsigned)pin_get(P_IN_WAKEUP);
+			say("%u ms: message 0x%x, status 0x%x, MSI %u, active %d, wakeup %u, LTSSM 0x%02x", i * 10, word, rd(ipc, SH_CP2AP_STATUS),
+			    rd(mbox, MB_MSI_DATA), pin_get(P_IN_ACTIVE), pin, rd(elbi, 0x2c8) & 0x3f);
+			was = word;
+		}
+		if ((word & 0xff) == 0xc8 && state == 0) {
+			say("PHONE_START: the modem can 0x%x 0x%x", rd(ipc, 0xa4), rd(ipc, 0xac));
+			for (unsigned k = 0; k < 8; k++) {
+				wr(ipc, SH_FMT_PTRS + 4 * k, 0);
+			}
+			wr(ipc, SH_MAGIC, MAGIC_IPC);
+			wr(ipc, SH_ACCESS, 1);
+			if (!command(2)) {
+				return false;
+			}
+			state = 1;
+			say("INIT_END said: ONLINE");
+		}
+		if ((word & 0xff) == 0xc7 || (word & 0xff) == 0xc9) {
+			say("the modem crashed");
+			return false;
+		}
+		if (state == 1) {
+			(void)frames_seen("fmt", SH_FMT_PTRS, 0x2000, 0x1000, &n);
+			(void)frames_seen("raw", SH_RAW_PTRS, RAW_RX, RAW_RX_SIZE, &n);
+		}
+		rest(10);
+	}
+	pins_say("after 15 s");
+	say("%u frames", n);
+	return state == 1;
+}
+
 static int
 modem_step_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -975,7 +1119,7 @@ modem_step_sysctl SYSCTL_HANDLER_ARGS
 	if (error || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (want < 0 || want > 8) {
+	if (want < 0 || want > 9) {
 		return EINVAL;
 	}
 	lck_mtx_lock(&modem_lock);
@@ -991,7 +1135,7 @@ modem_step_sysctl SYSCTL_HANDLER_ARGS
 		done = 0;
 	}
 	while (done < (unsigned)want) {
-		static bool (*const steps[])(void) = { look, power, phy_start, NULL, endpoint, first_part, second_link, program };
+		static bool (*const steps[])(void) = { look, power, phy_start, NULL, endpoint, first_part, second_link, program, online };
 		bool ok = done == 3 ? link_train(1, 1) : steps[done]();
 
 		if (!ok) {
