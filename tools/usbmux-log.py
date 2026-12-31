@@ -91,13 +91,22 @@ try:
     while True:
         s = mux_connect(port)
         try:
-            while data := s.recv(65536):
+            while True:
+                try:
+                    data = s.recv(65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                # A failed output write must not look like a phone disconnect.
                 emit(data)
-        except OSError:
-            pass
-        s.close()
+        finally:
+            s.close()
         emit(('\n--- usbmux-log: the phone went away at %s; waiting for it again ---\n' %
               time.strftime('%H:%M:%S')).encode())
         time.sleep(1)
 except KeyboardInterrupt:
     pass
+finally:
+    if out:
+        out.close()
